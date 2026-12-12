@@ -1,7 +1,11 @@
 import 'dart:async';
+import 'dart:math' as math;
+
 import 'package:epub_plus/epub_plus.dart' hide Image;
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_html/flutter_html.dart';
 import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart' as html;
@@ -20,19 +24,149 @@ class BookReader extends StatefulWidget {
 }
 
 enum _Paper {
-  light('Light', Color(0xfffaf9f5), Color(0xff29241e)),
-  sepia('Sepia', Color(0xfff3e6c9), Color(0xff372b1c)),
-  dark('Dark', Color(0xff21201f), Color(0xffece4d7));
+  light(
+    'Light',
+    Color(0xfffaf9f5),
+    Color(0xfff1efe7),
+    Color(0xff29241e),
+    Color(0xff6b6359),
+    Color(0xff21594a),
+    Brightness.light,
+  ),
+  sepia(
+    'Sepia',
+    Color(0xfff3e6c9),
+    Color(0xffe9d8b3),
+    Color(0xff372b1c),
+    Color(0xff725f46),
+    Color(0xff7a4f23),
+    Brightness.light,
+  ),
+  dark(
+    'Dark',
+    Color(0xff1e1d1c),
+    Color(0xff282725),
+    Color(0xffece4d7),
+    Color(0xffa79e90),
+    Color(0xff7bc4a8),
+    Brightness.dark,
+  ),
+  black(
+    'Black',
+    Color(0xff0b0b0b),
+    Color(0xff171717),
+    Color(0xffdcd6cb),
+    Color(0xff968f83),
+    Color(0xff7bc4a8),
+    Brightness.dark,
+  );
 
-  const _Paper(this.label, this.page, this.ink);
+  const _Paper(
+    this.label,
+    this.page,
+    this.chrome,
+    this.ink,
+    this.muted,
+    this.accent,
+    this.brightness,
+  );
   final String label;
   final Color page;
+  final Color chrome;
   final Color ink;
+  final Color muted;
+  final Color accent;
+  final Brightness brightness;
 }
+
+enum _FontStyle {
+  serif('Serif', 'serif'),
+  sans('Sans', 'sans-serif'),
+  mono('Mono', 'monospace');
+
+  const _FontStyle(this.label, this.family);
+  final String label;
+  final String family;
+}
+
+enum _MarginWidth {
+  narrow('Narrow', 540, 36),
+  standard('Standard', 680, 26),
+  wide('Wide', 860, 18);
+
+  const _MarginWidth(this.label, this.maxWidth, this.horizontalPadding);
+  final String label;
+  final double maxWidth;
+  final double horizontalPadding;
+}
+
+enum _TextAlignOption {
+  left('Left', TextAlign.start),
+  justify('Justify', TextAlign.justify);
+
+  const _TextAlignOption(this.label, this.align);
+  final String label;
+  final TextAlign align;
+}
+
+class _HighlightPalette {
+  const _HighlightPalette(
+    this.name,
+    this.label,
+    this.swatch,
+    this.lightTint,
+    this.darkTint,
+  );
+
+  final String name;
+  final String label;
+  final Color swatch;
+  final Color lightTint;
+  final Color darkTint;
+
+  static const values = [
+    _HighlightPalette(
+      'yellow',
+      'Yellow',
+      Color(0xffe7c547),
+      Color(0x80ffe57f),
+      Color(0x59ffd54f),
+    ),
+    _HighlightPalette(
+      'green',
+      'Green',
+      Color(0xff5fb37b),
+      Color(0x669be7b0),
+      Color(0x5269c989),
+    ),
+    _HighlightPalette(
+      'blue',
+      'Blue',
+      Color(0xff5b9bd5),
+      Color(0x669cc8f2),
+      Color(0x5264a8e8),
+    ),
+    _HighlightPalette(
+      'pink',
+      'Pink',
+      Color(0xffdb7a9b),
+      Color(0x66f5a7c1),
+      Color(0x52e07a9e),
+    ),
+  ];
+
+  static _HighlightPalette byName(String name) =>
+      values.where((item) => item.name == name).firstOrNull ?? values.first;
+}
+
+typedef _ReadingSpot = ({int section, double fraction, String label});
 
 class _BookReaderState extends State<BookReader> {
   final _scroll = ScrollController();
   final _pdf = PdfViewerController();
+  final _focusNode = FocusNode();
+  final _recognizers = <TapGestureRecognizer>[];
+
   late final Future<void> _loading;
   late _EpubContents _epub;
   var _section = 0;
@@ -42,13 +176,32 @@ class _BookReaderState extends State<BookReader> {
   var _totalPages = 0;
   double? _pdfResizeTop;
   double? _pdfAutoZoom;
+
   var _font = 20.0;
+  var _lineHeight = 1.55;
+  var _fontStyle = _FontStyle.serif;
+  var _margins = _MarginWidth.standard;
+  var _textAlign = _TextAlignOption.left;
   var _paper = _Paper.light;
+
   var _fraction = 0.0;
   var _restoring = false;
   var _resuming = true;
+  var _distractionFree = false;
+  String? _selectedText;
+  String _lastHighlightColor = 'yellow';
+  _ReadingSpot? _returnSpot;
+
+  var _bookmarks = <ReaderBookmark>[];
+  var _highlights = <ReaderHighlight>[];
+  String? _cachedMarkup;
+  int? _cachedMarkupSection;
+  int _annotationsVersion = 0;
+  int _cachedMarkupVersion = -1;
+
   Timer? _pending;
   Future<void> _writes = Future.value();
+  Future<void> _annotationWrites = Future.value();
   List<PdfOutlineNode> _outline = [];
 
   bool get _isEpub => widget.book.format == 'EPUB';
@@ -64,6 +217,7 @@ class _BookReaderState extends State<BookReader> {
   Future<void> _load() async {
     final progress = await widget.book.readProgress();
     if (_isEpub) {
+      final annotations = await widget.book.readAnnotations();
       _epub = await compute(_parseEpub, await widget.book.file.readAsBytes());
       _section = ((progress['section'] as int?) ?? 0).clamp(
         0,
@@ -71,14 +225,40 @@ class _BookReaderState extends State<BookReader> {
       );
       _fraction = ((progress['offset'] as num?)?.toDouble() ?? 0).clamp(0, 1);
       _font = ((progress['font'] as num?)?.toDouble() ?? 20).clamp(14, 34);
+      _lineHeight = ((progress['lineHeight'] as num?)?.toDouble() ?? 1.55)
+          .clamp(1.2, 2.2);
+      _fontStyle =
+          _FontStyle.values
+              .where((item) => item.name == progress['fontFamily'])
+              .firstOrNull ??
+          _FontStyle.serif;
+      _margins =
+          _MarginWidth.values
+              .where((item) => item.name == progress['margins'])
+              .firstOrNull ??
+          _MarginWidth.standard;
+      _textAlign =
+          _TextAlignOption.values
+              .where((item) => item.name == progress['align'])
+              .firstOrNull ??
+          _TextAlignOption.left;
       _paper =
           _Paper.values
               .where((paper) => paper.name == progress['paper'])
               .firstOrNull ??
           _Paper.light;
+      _bookmarks = List.of(annotations.bookmarks);
+      _highlights = List.of(annotations.highlights);
     } else {
       _initialPage = _page = (progress['page'] as int?) ?? 1;
     }
+  }
+
+  void _disposeRecognizers() {
+    for (final recognizer in _recognizers) {
+      recognizer.dispose();
+    }
+    _recognizers.clear();
   }
 
   void _restoreScroll({bool resuming = false}) {
@@ -92,12 +272,48 @@ class _BookReaderState extends State<BookReader> {
     });
   }
 
+  void _refreshHtml({bool keepScroll = true}) {
+    _htmlKey = GlobalKey();
+    if (keepScroll) _restoreScroll();
+  }
+
   void _scrolled() {
     if (_restoring || !_scroll.hasClients) return;
     _resuming = false;
     final max = _scroll.position.maxScrollExtent;
-    _fraction = max > 0 ? (_scroll.offset / max).clamp(0, 1) : 0;
+    final next = max > 0 ? (_scroll.offset / max).clamp(0.0, 1.0) : 0.0;
+    final oldPercent = (_overallProgress * 100).round();
+    _fraction = next;
+    final newPercent = (_overallProgress * 100).round();
+    if (oldPercent != newPercent && mounted) {
+      setState(() {});
+    }
     _queueSave();
+  }
+
+  double get _overallProgress {
+    if (!_isEpub || _epub.totalLength <= 0) return 0;
+    final start = _epub.sectionStarts[_section];
+    final length = _epub.sections[_section].length;
+    return ((start + _fraction * length) / _epub.totalLength).clamp(0.0, 1.0);
+  }
+
+  String _chapterTitleFor(int section) {
+    final matching = _epub.headings.where((h) => h.section == section);
+    if (matching.isNotEmpty) return matching.first.title;
+    for (final heading in _epub.headings.reversed) {
+      if (heading.section <= section) return heading.title;
+    }
+    return 'Section ${section + 1}';
+  }
+
+  int _activeHeadingIndex() {
+    final exact = _epub.headings.indexWhere((h) => h.section == _section);
+    if (exact >= 0) return exact;
+    for (var i = _epub.headings.length - 1; i >= 0; i--) {
+      if (_epub.headings[i].section <= _section) return i;
+    }
+    return 0;
   }
 
   void _queueSave() {
@@ -110,12 +326,28 @@ class _BookReaderState extends State<BookReader> {
         ? <String, Object>{
             'section': _section,
             'offset': _fraction,
+            'progress': _overallProgress,
             'paper': _paper.name,
             'font': _font,
+            'lineHeight': _lineHeight,
+            'fontFamily': _fontStyle.name,
+            'margins': _margins.name,
+            'align': _textAlign.name,
           }
         : <String, Object>{'page': _page};
     _writes = _writes
         .then((_) => widget.book.writeProgress(state))
+        .catchError((Object _) {});
+  }
+
+  void _saveAnnotations() {
+    _annotationsVersion++;
+    final snapshot = ReaderAnnotations(
+      bookmarks: List.of(_bookmarks),
+      highlights: List.of(_highlights),
+    );
+    _annotationWrites = _annotationWrites
+        .then((_) => widget.book.writeAnnotations(snapshot))
         .catchError((Object _) {});
   }
 
@@ -126,6 +358,8 @@ class _BookReaderState extends State<BookReader> {
       _pending!.cancel();
       _save();
     }
+    _disposeRecognizers();
+    _focusNode.dispose();
     _scroll.dispose();
     super.dispose();
   }
@@ -155,12 +389,32 @@ class _BookReaderState extends State<BookReader> {
     _pdfPageChanged(page);
   }
 
-  void _jump(int section, [String? anchor]) {
+  void _jump(
+    int section, {
+    String? anchor,
+    double fraction = 0,
+    bool recordReturn = false,
+  }) {
+    final clampedSection = section.clamp(0, _epub.sections.length - 1);
+    final clampedFraction = fraction.clamp(0.0, 1.0);
+    if (recordReturn &&
+        (clampedSection != _section ||
+            (clampedFraction - _fraction).abs() > 0.08 ||
+            (anchor != null && anchor.isNotEmpty))) {
+      _returnSpot = (
+        section: _section,
+        fraction: _fraction,
+        label: _chapterTitleFor(_section),
+      );
+    }
     _resuming = false;
     setState(() {
-      _section = section;
+      _selectedText = null;
+      _section = clampedSection;
+      // Always use a fresh GlobalKey so flutter_html's AnchorKey._registry
+      // attaches fresh anchor keys for same-section and cross-section jumps.
       _htmlKey = GlobalKey();
-      _fraction = 0;
+      _fraction = clampedFraction;
     });
     _restoreScroll();
     if (anchor != null && anchor.isNotEmpty) {
@@ -168,85 +422,819 @@ class _BookReaderState extends State<BookReader> {
         if (!mounted) return;
         final key = AnchorKey.forId(_htmlKey, anchor);
         if (key?.currentContext case final anchorContext?) {
-          Scrollable.ensureVisible(anchorContext);
+          Scrollable.ensureVisible(anchorContext, alignment: 0.08);
         }
       });
     }
     _queueSave();
   }
 
-  void _epubContents() async {
-    final chosen = await showModalBottomSheet<_Heading>(
+  void _returnToPreviousSpot() {
+    final spot = _returnSpot;
+    if (spot == null) return;
+    _returnSpot = null;
+    _jump(spot.section, fraction: spot.fraction);
+  }
+
+  ReaderBookmark? get _currentBookmark {
+    for (final bookmark in _bookmarks) {
+      if (bookmark.section == _section &&
+          (bookmark.fraction - _fraction).abs() < 0.06) {
+        return bookmark;
+      }
+    }
+    return null;
+  }
+
+  String _excerptAt(int section, double fraction) {
+    final text = _epub.sections[section].plainText;
+    if (text.isEmpty) return '';
+    final center = (fraction * text.length).round().clamp(0, text.length);
+    var start = math.max(0, center - 24);
+    if (start > 0) {
+      final space = text.indexOf(' ', start);
+      if (space > 0 && space < start + 20) start = space + 1;
+    }
+    var end = math.min(text.length, start + 140);
+    if (end < text.length) {
+      final space = text.lastIndexOf(' ', end);
+      if (space > start + 40) end = space;
+    }
+    final snippet = text.substring(start, end).trim();
+    return '${start > 0 ? '…' : ''}$snippet${end < text.length ? '…' : ''}';
+  }
+
+  void _toggleBookmark() {
+    final existing = _currentBookmark;
+    if (existing != null) {
+      setState(() => _bookmarks.removeWhere((item) => item.id == existing.id));
+      _saveAnnotations();
+      _showToast('Bookmark removed');
+      return;
+    }
+    final now = DateTime.now();
+    final bookmark = ReaderBookmark(
+      id: 'bm-${now.microsecondsSinceEpoch}',
+      section: _section,
+      fraction: _fraction,
+      chapterTitle: _chapterTitleFor(_section),
+      excerpt: _excerptAt(_section, _fraction),
+      createdAt: now,
+    );
+    setState(() => _bookmarks.insert(0, bookmark));
+    _saveAnnotations();
+    _showToast('Bookmarked ${_chapterTitleFor(_section)}');
+  }
+
+  void _showToast(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(message),
+          duration: const Duration(seconds: 2),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+  }
+
+  int _findOccurrenceInSection(String selected) {
+    final needle = _normalizeWhitespace(selected);
+    if (needle.isEmpty) return 0;
+    final haystack = _epub.sections[_section].plainText;
+    final matches = <int>[];
+    var index = 0;
+    while (true) {
+      final found = haystack.indexOf(needle, index);
+      if (found < 0) break;
+      matches.add(found);
+      index = found + needle.length;
+    }
+    if (matches.length <= 1) return 0;
+    final targetPos = (_fraction * haystack.length).round();
+    var bestIndex = 0;
+    var bestDistance = (matches.first - targetPos).abs();
+    for (var i = 1; i < matches.length; i++) {
+      final distance = (matches[i] - targetPos).abs();
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        bestIndex = i;
+      }
+    }
+    return bestIndex;
+  }
+
+  Future<void> _createHighlight(
+    String rawText, {
+    String? color,
+    bool openNoteEditor = false,
+  }) async {
+    final text = _normalizeWhitespace(rawText);
+    if (text.isEmpty) return;
+    final chosenColor = color ?? _lastHighlightColor;
+    _lastHighlightColor = chosenColor;
+    final now = DateTime.now();
+    final highlight = ReaderHighlight(
+      id: 'h-${now.microsecondsSinceEpoch}',
+      section: _section,
+      text: text,
+      occurrence: _findOccurrenceInSection(text),
+      color: chosenColor,
+      chapterTitle: _chapterTitleFor(_section),
+      fraction: _fraction,
+      createdAt: now,
+      updatedAt: now,
+    );
+    setState(() {
+      _highlights.insert(0, highlight);
+      _selectedText = null;
+      _refreshHtml();
+    });
+    _saveAnnotations();
+    if (openNoteEditor) {
+      await _editHighlightSheet(highlight);
+    } else {
+      _showToast('Passage highlighted');
+    }
+  }
+
+  void _openHighlightById(String id) {
+    final highlight = _highlights.where((h) => h.id == id).firstOrNull;
+    if (highlight != null) {
+      unawaited(_editHighlightSheet(highlight));
+    }
+  }
+
+  Future<void> _editHighlightSheet(ReaderHighlight initial) async {
+    final theme = _sheetTheme(context);
+    await showModalBottomSheet<void>(
       context: context,
+      isScrollControlled: true,
       showDragHandle: true,
-      builder: (context) => _Contents(
-        children: [
-          for (final heading in _epub.headings)
-            ListTile(
-              contentPadding: EdgeInsets.only(
-                left: 24 + heading.depth * 14.0,
-                right: 20,
-              ),
-              selected: heading.section == _section,
-              title: Text(heading.title),
-              onTap: () => Navigator.pop(context, heading),
-            ),
-        ],
+      backgroundColor: _paper.chrome,
+      builder: (sheetContext) => Theme(
+        data: theme,
+        child: _HighlightNoteSheet(
+          initial: initial,
+          paper: _paper,
+          onDelete: () {
+            setState(() {
+              _highlights.removeWhere((h) => h.id == initial.id);
+              _refreshHtml();
+            });
+            _saveAnnotations();
+            Navigator.pop(sheetContext);
+            _showToast('Highlight removed');
+          },
+          onSave: (color, note) {
+            _lastHighlightColor = color;
+            final updated = initial.copyWith(
+              color: color,
+              note: note,
+              updatedAt: DateTime.now(),
+            );
+            setState(() {
+              final idx = _highlights.indexWhere((h) => h.id == initial.id);
+              if (idx >= 0) _highlights[idx] = updated;
+              _refreshHtml();
+            });
+            _saveAnnotations();
+            Navigator.pop(sheetContext);
+          },
+        ),
       ),
     );
-    if (mounted && chosen != null) _jump(chosen.section, chosen.anchor);
+  }
+
+  ThemeData _sheetTheme(BuildContext context) {
+    final base = Theme.of(context);
+    final scheme = ColorScheme.fromSeed(
+      seedColor: _paper.accent,
+      brightness: _paper.brightness,
+      surface: _paper.chrome,
+    );
+    return base.copyWith(
+      brightness: _paper.brightness,
+      colorScheme: scheme,
+      scaffoldBackgroundColor: _paper.chrome,
+      dividerColor: _paper.muted.withValues(alpha: 0.25),
+      textTheme: base.textTheme.apply(
+        bodyColor: _paper.ink,
+        displayColor: _paper.ink,
+      ),
+      iconTheme: IconThemeData(color: _paper.ink),
+      listTileTheme: ListTileThemeData(
+        textColor: _paper.ink,
+        iconColor: _paper.muted,
+        selectedColor: _paper.accent,
+        selectedTileColor: _paper.accent.withValues(alpha: 0.12),
+      ),
+      chipTheme: ChipThemeData(
+        color: WidgetStateProperty.resolveWith(
+          (states) => states.contains(WidgetState.selected)
+              ? _paper.accent
+              : _paper.page,
+        ),
+        checkmarkColor: _paper.page,
+        side: BorderSide(color: _paper.muted.withValues(alpha: 0.35)),
+        labelStyle: TextStyle(
+          color: WidgetStateColor.resolveWith(
+            (states) => states.contains(WidgetState.selected)
+                ? _paper.page
+                : _paper.ink,
+          ),
+          fontWeight: FontWeight.w500,
+        ),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+      ),
+    );
+  }
+
+  Future<void> _openReaderPanel({int initialTab = 0}) async {
+    final theme = _sheetTheme(context);
+    final activeHeading = _activeHeadingIndex();
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      backgroundColor: _paper.chrome,
+      builder: (sheetContext) => Theme(
+        data: theme,
+        child: FractionallySizedBox(
+          heightFactor: 0.78,
+          child: DefaultTabController(
+            length: 3,
+            initialIndex: initialTab,
+            child: StatefulBuilder(
+              builder: (context, refresh) => SafeArea(
+                child: Column(
+                  children: [
+                    TabBar(
+                      labelColor: _paper.accent,
+                      unselectedLabelColor: _paper.muted,
+                      indicatorColor: _paper.accent,
+                      tabs: [
+                        const Tab(text: 'Contents'),
+                        Tab(
+                          text: _bookmarks.isEmpty
+                              ? 'Bookmarks'
+                              : 'Bookmarks (${_bookmarks.length})',
+                        ),
+                        Tab(
+                          text: _highlights.isEmpty
+                              ? 'Notes'
+                              : 'Notes (${_highlights.length})',
+                        ),
+                      ],
+                    ),
+                    Expanded(
+                      child: TabBarView(
+                        children: [
+                          _tocTab(sheetContext, activeHeading),
+                          _bookmarksTab(sheetContext, refresh),
+                          _highlightsTab(sheetContext, refresh),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _tocTab(BuildContext sheetContext, int activeHeading) {
+    final bookmarkSections = {for (final b in _bookmarks) b.section};
+    final highlightSections = {for (final h in _highlights) h.section};
+    return _AutoScrollTocList(
+      initialIndex: activeHeading,
+      itemCount: _epub.headings.length,
+      itemBuilder: (context, index) {
+        final heading = _epub.headings[index];
+        final isSelected = index == activeHeading;
+        final hasBm = bookmarkSections.contains(heading.section);
+        final hasHl = highlightSections.contains(heading.section);
+        return ListTile(
+          contentPadding: EdgeInsets.only(
+            left: 24 + heading.depth * 14.0,
+            right: 20,
+          ),
+          selected: isSelected,
+          title: Text(
+            heading.title,
+            style: TextStyle(
+              fontWeight: isSelected ? FontWeight.w700 : FontWeight.w400,
+            ),
+          ),
+          trailing: (hasBm || hasHl)
+              ? Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (hasBm)
+                      Icon(Icons.bookmark, size: 16, color: _paper.accent),
+                    if (hasHl)
+                      Padding(
+                        padding: const EdgeInsets.only(left: 4),
+                        child: Icon(
+                          Icons.border_color,
+                          size: 15,
+                          color: _paper.muted,
+                        ),
+                      ),
+                  ],
+                )
+              : null,
+          onTap: () {
+            Navigator.pop(sheetContext);
+            _jump(heading.section, anchor: heading.anchor, recordReturn: true);
+          },
+        );
+      },
+    );
+  }
+
+  Widget _bookmarksTab(
+    BuildContext sheetContext,
+    void Function(void Function()) refresh,
+  ) {
+    if (_bookmarks.isEmpty) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Text(
+            'No bookmarks yet. Tap the bookmark icon in the toolbar to save your place.',
+            textAlign: TextAlign.center,
+            style: TextStyle(color: _paper.muted),
+          ),
+        ),
+      );
+    }
+    return ListView.separated(
+      padding: const EdgeInsets.symmetric(vertical: 8),
+      itemCount: _bookmarks.length,
+      separatorBuilder: (_, _) => const Divider(height: 1),
+      itemBuilder: (context, index) {
+        final bm = _bookmarks[index];
+        final pct = _progressPercentFor(bm.section, bm.fraction);
+        return ListTile(
+          leading: Icon(Icons.bookmark, color: _paper.accent),
+          title: Text(
+            bm.chapterTitle.isEmpty
+                ? 'Section ${bm.section + 1}'
+                : bm.chapterTitle,
+            style: const TextStyle(fontWeight: FontWeight.w600),
+          ),
+          subtitle: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (bm.excerpt.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Text(
+                    bm.excerpt,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(color: _paper.muted),
+                  ),
+                ),
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text(
+                  '$pct% · ${_formatDate(bm.createdAt)}',
+                  style: TextStyle(fontSize: 12, color: _paper.muted),
+                ),
+              ),
+            ],
+          ),
+          trailing: IconButton(
+            tooltip: 'Remove bookmark',
+            icon: const Icon(Icons.delete_outline, size: 20),
+            onPressed: () {
+              setState(
+                () => _bookmarks.removeWhere((item) => item.id == bm.id),
+              );
+              _saveAnnotations();
+              refresh(() {});
+            },
+          ),
+          onTap: () {
+            Navigator.pop(sheetContext);
+            _jump(bm.section, fraction: bm.fraction, recordReturn: true);
+          },
+        );
+      },
+    );
+  }
+
+  Widget _highlightsTab(
+    BuildContext sheetContext,
+    void Function(void Function()) refresh,
+  ) {
+    if (_highlights.isEmpty) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Text(
+            'No highlights or notes yet. Select any passage while reading to highlight or add a margin note.',
+            textAlign: TextAlign.center,
+            style: TextStyle(color: _paper.muted),
+          ),
+        ),
+      );
+    }
+    return ListView.separated(
+      padding: const EdgeInsets.symmetric(vertical: 8),
+      itemCount: _highlights.length,
+      separatorBuilder: (_, _) => const Divider(height: 1),
+      itemBuilder: (context, index) {
+        final hl = _highlights[index];
+        final swatch = _HighlightPalette.byName(hl.color).swatch;
+        return ListTile(
+          contentPadding: const EdgeInsets.symmetric(
+            horizontal: 20,
+            vertical: 6,
+          ),
+          leading: Container(
+            width: 6,
+            height: 44,
+            decoration: BoxDecoration(
+              color: swatch,
+              borderRadius: BorderRadius.circular(3),
+            ),
+          ),
+          title: Text(
+            '“${hl.text}”',
+            maxLines: 3,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(fontStyle: FontStyle.italic),
+          ),
+          subtitle: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (hl.note.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Text(hl.note, style: TextStyle(color: _paper.ink)),
+                ),
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text(
+                  '${hl.chapterTitle.isEmpty ? 'Section ${hl.section + 1}' : hl.chapterTitle} · ${_formatDate(hl.updatedAt)}',
+                  style: TextStyle(fontSize: 12, color: _paper.muted),
+                ),
+              ),
+            ],
+          ),
+          trailing: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              IconButton(
+                tooltip: 'Edit note',
+                icon: const Icon(Icons.edit_outlined, size: 19),
+                onPressed: () {
+                  Navigator.pop(sheetContext);
+                  unawaited(_editHighlightSheet(hl));
+                },
+              ),
+              IconButton(
+                tooltip: 'Delete highlight',
+                icon: const Icon(Icons.delete_outline, size: 19),
+                onPressed: () {
+                  setState(() {
+                    _highlights.removeWhere((item) => item.id == hl.id);
+                    _refreshHtml();
+                  });
+                  _saveAnnotations();
+                  refresh(() {});
+                },
+              ),
+            ],
+          ),
+          onTap: () {
+            Navigator.pop(sheetContext);
+            _jump(
+              hl.section,
+              anchor: 'hl-${hl.id}',
+              fraction: hl.fraction,
+              recordReturn: true,
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Future<void> _openSearch() async {
+    final theme = _sheetTheme(context);
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      backgroundColor: _paper.chrome,
+      builder: (sheetContext) => Theme(
+        data: theme,
+        child: FractionallySizedBox(
+          heightFactor: 0.78,
+          child: _SearchSheet(
+            paper: _paper,
+            search: _searchBook,
+            chapterTitle: _chapterTitleFor,
+            onSelect: (hit) {
+              Navigator.pop(sheetContext);
+              _jump(hit.section, fraction: hit.fraction, recordReturn: true);
+            },
+          ),
+        ),
+      ),
+    );
+  }
+
+  List<_SearchHit> _searchBook(String query) {
+    final needle = query.toLowerCase();
+    final hits = <_SearchHit>[];
+    for (var s = 0; s < _epub.sections.length && hits.length < 100; s++) {
+      final text = _epub.sections[s].plainText;
+      final lower = text.toLowerCase();
+      var start = 0;
+      while (hits.length < 100) {
+        final idx = lower.indexOf(needle, start);
+        if (idx < 0) break;
+        final beforeStart = math.max(0, idx - 45);
+        final afterEnd = math.min(text.length, idx + needle.length + 65);
+        hits.add((
+          section: s,
+          fraction: text.isEmpty ? 0 : (idx / text.length).clamp(0.0, 1.0),
+          before:
+              '${beforeStart > 0 ? '…' : ''}${text.substring(beforeStart, idx)}',
+          match: text.substring(idx, idx + needle.length),
+          after:
+              '${text.substring(idx + needle.length, afterEnd)}${afterEnd < text.length ? '…' : ''}',
+        ));
+        start = idx + needle.length;
+      }
+    }
+    return hits;
+  }
+
+  int _progressPercentFor(int section, double fraction) {
+    if (_epub.totalLength <= 0) return 0;
+    final clamped = section.clamp(0, _epub.sections.length - 1);
+    final pos =
+        _epub.sectionStarts[clamped] +
+        fraction * _epub.sections[clamped].length;
+    return ((pos / _epub.totalLength) * 100).round().clamp(0, 100);
+  }
+
+  String _formatDate(DateTime date) {
+    if (date.millisecondsSinceEpoch == 0) return '';
+    const months = [
+      'Jan',
+      'Feb',
+      'Mar',
+      'Apr',
+      'May',
+      'Jun',
+      'Jul',
+      'Aug',
+      'Sep',
+      'Oct',
+      'Nov',
+      'Dec',
+    ];
+    return '${months[date.month - 1]} ${date.day}';
   }
 
   void _readerOptions() {
     showModalBottomSheet<void>(
       context: context,
+      isScrollControlled: true,
       showDragHandle: true,
+      backgroundColor: _paper.chrome,
       builder: (context) => StatefulBuilder(
-        builder: (context, refresh) => SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'Reading appearance',
-                  style: Theme.of(context).textTheme.titleLarge,
-                ),
-                const SizedBox(height: 16),
-                Wrap(
-                  spacing: 8,
-                  children: [
-                    for (final paper in _Paper.values)
-                      ChoiceChip(
-                        label: Text(paper.label),
-                        selected: _paper == paper,
-                        onSelected: (_) {
-                          setState(() => _paper = paper);
+        builder: (context, refresh) {
+          final theme = _sheetTheme(context);
+          return Theme(
+            data: theme,
+            child: ColoredBox(
+              color: _paper.chrome,
+              child: SafeArea(
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Reading appearance',
+                        style: theme.textTheme.titleLarge?.copyWith(
+                          color: _paper.ink,
+                        ),
+                      ),
+                      const SizedBox(height: 16),
+                      Text('Theme', style: TextStyle(color: _paper.muted)),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          for (final paper in _Paper.values)
+                            ChoiceChip(
+                              avatar: CircleAvatar(
+                                backgroundColor: paper.page,
+                                child: Container(
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    border: Border.all(
+                                      color: paper.ink.withValues(alpha: 0.4),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              label: Text(paper.label),
+                              selected: _paper == paper,
+                              onSelected: (_) {
+                                setState(() {
+                                  _paper = paper;
+                                  _refreshHtml();
+                                });
+                                refresh(() {});
+                                _queueSave();
+                              },
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 16),
+                      Text('Typeface', style: TextStyle(color: _paper.muted)),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 8,
+                        children: [
+                          for (final style in _FontStyle.values)
+                            ChoiceChip(
+                              label: Text(
+                                style.label,
+                                style: TextStyle(fontFamily: style.family),
+                              ),
+                              selected: _fontStyle == style,
+                              onSelected: (_) {
+                                setState(() {
+                                  _fontStyle = style;
+                                  _refreshHtml();
+                                });
+                                refresh(() {});
+                                _queueSave();
+                              },
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 16),
+                      Row(
+                        children: [
+                          Text(
+                            'Text size · ${_font.round()}',
+                            style: TextStyle(color: _paper.ink),
+                          ),
+                          const Spacer(),
+                          IconButton(
+                            tooltip: 'Decrease text size',
+                            onPressed: _font > 14
+                                ? () {
+                                    setState(() {
+                                      _font = (_font - 2).clamp(14, 34);
+                                      _refreshHtml();
+                                    });
+                                    refresh(() {});
+                                    _queueSave();
+                                  }
+                                : null,
+                            icon: const Icon(Icons.remove),
+                          ),
+                          IconButton(
+                            tooltip: 'Increase text size',
+                            onPressed: _font < 34
+                                ? () {
+                                    setState(() {
+                                      _font = (_font + 2).clamp(14, 34);
+                                      _refreshHtml();
+                                    });
+                                    refresh(() {});
+                                    _queueSave();
+                                  }
+                                : null,
+                            icon: const Icon(Icons.add),
+                          ),
+                        ],
+                      ),
+                      Slider(
+                        value: _font,
+                        min: 14,
+                        max: 34,
+                        divisions: 10,
+                        onChanged: (value) {
+                          setState(() {
+                            _font = value;
+                            _refreshHtml();
+                          });
                           refresh(() {});
                           _queueSave();
                         },
                       ),
-                  ],
+                      const SizedBox(height: 8),
+                      Text(
+                        'Line spacing · ${_lineHeight.toStringAsFixed(2)}',
+                        style: TextStyle(color: _paper.ink),
+                      ),
+                      Slider(
+                        value: _lineHeight,
+                        min: 1.2,
+                        max: 2.2,
+                        divisions: 10,
+                        onChanged: (value) {
+                          setState(() {
+                            _lineHeight = value;
+                            _refreshHtml();
+                          });
+                          refresh(() {});
+                          _queueSave();
+                        },
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  'Margins',
+                                  style: TextStyle(color: _paper.muted),
+                                ),
+                                const SizedBox(height: 8),
+                                Wrap(
+                                  spacing: 6,
+                                  runSpacing: 6,
+                                  children: [
+                                    for (final margin in _MarginWidth.values)
+                                      ChoiceChip(
+                                        label: Text(margin.label),
+                                        selected: _margins == margin,
+                                        onSelected: (_) {
+                                          setState(() {
+                                            _margins = margin;
+                                            _refreshHtml();
+                                          });
+                                          refresh(() {});
+                                          _queueSave();
+                                        },
+                                      ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'Alignment',
+                                style: TextStyle(color: _paper.muted),
+                              ),
+                              const SizedBox(height: 8),
+                              Wrap(
+                                spacing: 6,
+                                children: [
+                                  for (final align in _TextAlignOption.values)
+                                    ChoiceChip(
+                                      label: Text(align.label),
+                                      selected: _textAlign == align,
+                                      onSelected: (_) {
+                                        setState(() {
+                                          _textAlign = align;
+                                          _refreshHtml();
+                                        });
+                                        refresh(() {});
+                                        _queueSave();
+                                      },
+                                    ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
                 ),
-                const SizedBox(height: 16),
-                Text('Text size · ${_font.round()}'),
-                Slider(
-                  value: _font,
-                  min: 14,
-                  max: 34,
-                  divisions: 10,
-                  onChanged: (value) {
-                    setState(() => _font = value);
-                    refresh(() {});
-                    _restoreScroll();
-                    _queueSave();
-                  },
-                ),
-              ],
+              ),
             ),
-          ),
-        ),
+          );
+        },
       ),
     );
   }
@@ -273,6 +1261,83 @@ class _BookReaderState extends State<BookReader> {
     );
   }
 
+  KeyEventResult _handleKey(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent || !_isEpub) return KeyEventResult.ignored;
+    final key = event.logicalKey;
+    final ctrlOrMeta =
+        HardwareKeyboard.instance.isControlPressed ||
+        HardwareKeyboard.instance.isMetaPressed;
+    final shift = HardwareKeyboard.instance.isShiftPressed;
+
+    if (ctrlOrMeta && key == LogicalKeyboardKey.keyF) {
+      unawaited(_openSearch());
+      return KeyEventResult.handled;
+    }
+    if (ctrlOrMeta && key == LogicalKeyboardKey.keyB) {
+      _toggleBookmark();
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.escape && _distractionFree) {
+      setState(() => _distractionFree = false);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.pageDown ||
+        (key == LogicalKeyboardKey.space && !shift)) {
+      _scrollByViewport(0.85);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.pageUp ||
+        (key == LogicalKeyboardKey.space && shift)) {
+      _scrollByViewport(-0.85);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowRight &&
+        _section + 1 < _epub.sections.length) {
+      _jump(_section + 1);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowLeft && _section > 0) {
+      _jump(_section - 1);
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  void _scrollByViewport(double factor) {
+    if (!_scroll.hasClients) return;
+    final delta = _scroll.position.viewportDimension * factor;
+    final target = (_scroll.offset + delta).clamp(
+      0.0,
+      _scroll.position.maxScrollExtent,
+    );
+    unawaited(
+      _scroll.animateTo(
+        target,
+        duration: const Duration(milliseconds: 220),
+        curve: Curves.easeOutCubic,
+      ),
+    );
+  }
+
+  String _markupWithHighlights(int section) {
+    if (_cachedMarkupSection == section &&
+        _cachedMarkupVersion == _annotationsVersion &&
+        _cachedMarkup != null) {
+      return _cachedMarkup!;
+    }
+    final sectionHighlights = _highlights
+        .where((h) => h.section == section)
+        .toList();
+    final markup = _injectHighlights(
+      _epub.sections[section].markup,
+      sectionHighlights,
+    );
+    _cachedMarkupSection = section;
+    _cachedMarkupVersion = _annotationsVersion;
+    _cachedMarkup = markup;
+    return markup;
+  }
+
   @override
   Widget build(BuildContext context) => FutureBuilder<void>(
     future: _loading,
@@ -280,79 +1345,263 @@ class _BookReaderState extends State<BookReader> {
       final ready =
           snapshot.connectionState == ConnectionState.done &&
           !snapshot.hasError;
-      return Scaffold(
-        appBar: AppBar(
-          title: Text(widget.book.title),
-          actions: [
-            if (ready && (_isEpub || _outline.isNotEmpty))
-              IconButton(
-                tooltip: 'Table of contents',
-                icon: const Icon(Icons.toc),
-                onPressed: _isEpub ? _epubContents : _pdfContents,
-              ),
-            if (ready && _isEpub)
-              IconButton(
-                tooltip: 'Reading appearance',
-                icon: const Icon(Icons.text_fields),
-                onPressed: _readerOptions,
-              ),
-          ],
-        ),
-        body: snapshot.hasError
-            ? const Center(
-                child: Text(
-                  'This book could not be opened. It may be damaged or protected by DRM.',
+      final themedChrome = ready && _isEpub;
+      final bg = themedChrome ? _paper.page : null;
+      final barBg = themedChrome ? _paper.chrome : null;
+      final barFg = themedChrome ? _paper.ink : null;
+      final bookmarked = themedChrome && _currentBookmark != null;
+
+      return Focus(
+        focusNode: _focusNode,
+        autofocus: true,
+        onKeyEvent: _handleKey,
+        child: Scaffold(
+          backgroundColor: bg,
+          appBar: (_distractionFree && themedChrome)
+              ? null
+              : AppBar(
+                  backgroundColor: barBg,
+                  foregroundColor: barFg,
+                  iconTheme: barFg != null ? IconThemeData(color: barFg) : null,
+                  title: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        widget.book.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      if (themedChrome)
+                        Text(
+                          '${_chapterTitleFor(_section)} · ${(_overallProgress * 100).round().clamp(0, 100)}%',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: _paper.muted,
+                            fontWeight: FontWeight.w400,
+                          ),
+                        ),
+                    ],
+                  ),
+                  actions: [
+                    if (ready && _isEpub)
+                      IconButton(
+                        tooltip: 'Search in book',
+                        icon: const Icon(Icons.search),
+                        onPressed: _openSearch,
+                      ),
+                    if (ready && _isEpub)
+                      IconButton(
+                        tooltip: bookmarked
+                            ? 'Remove bookmark'
+                            : 'Add bookmark',
+                        icon: Icon(
+                          bookmarked ? Icons.bookmark : Icons.bookmark_border,
+                          color: bookmarked ? _paper.accent : barFg,
+                        ),
+                        onPressed: _toggleBookmark,
+                      ),
+                    if (ready && (_isEpub || _outline.isNotEmpty))
+                      IconButton(
+                        tooltip: 'Table of contents',
+                        icon: const Icon(Icons.toc),
+                        onPressed: _isEpub
+                            ? () => _openReaderPanel(initialTab: 0)
+                            : _pdfContents,
+                      ),
+                    if (ready && _isEpub)
+                      IconButton(
+                        tooltip: 'Reading appearance',
+                        icon: const Icon(Icons.text_fields),
+                        onPressed: _readerOptions,
+                      ),
+                    if (ready && _isEpub)
+                      IconButton(
+                        tooltip: 'Distraction-free mode',
+                        icon: const Icon(Icons.fullscreen),
+                        onPressed: () =>
+                            setState(() => _distractionFree = true),
+                      ),
+                  ],
                 ),
-              )
-            : !ready
-            ? const Center(child: CircularProgressIndicator())
-            : _isEpub
-            ? _epubView()
-            : _pdfView(),
+          body: snapshot.hasError
+              ? const Center(
+                  child: Text(
+                    'This book could not be opened. It may be damaged or protected by DRM.',
+                  ),
+                )
+              : !ready
+              ? const Center(child: CircularProgressIndicator())
+              : _isEpub
+              ? _epubView()
+              : _pdfView(),
+        ),
       );
     },
   );
 
   Widget _epubView() {
     final item = _epub.sections[_section];
-    return ColoredBox(
-      color: _paper.page,
-      child: Column(
-        children: [
-          Expanded(
-            child: NotificationListener<ScrollMetricsNotification>(
-              onNotification: (notification) {
-                if (_resuming && notification.depth == 0) {
-                  _restoreScroll(resuming: true);
-                  WidgetsBinding.instance.ensureVisualUpdate();
-                }
-                return false;
-              },
-              child: Scrollbar(
-                controller: _scroll,
-                child: SingleChildScrollView(
-                  controller: _scroll,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 26,
-                    vertical: 24,
-                  ),
-                  child: Center(
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 700),
+    final markup = _markupWithHighlights(_section);
+    _disposeRecognizers();
+    final isDark = _paper.brightness == Brightness.dark;
+    final pct = (_overallProgress * 100).round().clamp(0, 100);
+
+    final content = NotificationListener<ScrollMetricsNotification>(
+      onNotification: (notification) {
+        if (_resuming && notification.depth == 0) {
+          _restoreScroll(resuming: true);
+          WidgetsBinding.instance.ensureVisualUpdate();
+        }
+        return false;
+      },
+      child: Scrollbar(
+        controller: _scroll,
+        child: SingleChildScrollView(
+          controller: _scroll,
+          padding: EdgeInsets.symmetric(
+            horizontal: _margins.horizontalPadding,
+            vertical: _distractionFree ? 36 : 24,
+          ),
+          child: Center(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: _margins.maxWidth),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  DefaultTextStyle(
+                    style: TextStyle(
+                      color: _paper.ink,
+                      fontSize: _font,
+                      fontFamily: _fontStyle.family,
+                      height: _lineHeight,
+                    ),
+                    child: SelectionArea(
+                      onSelectionChanged: (content) {
+                        final text = content?.plainText.trim();
+                        final next = (text != null && text.isNotEmpty)
+                            ? text
+                            : null;
+                        if (next != _selectedText) {
+                          setState(() => _selectedText = next);
+                        }
+                      },
+                      contextMenuBuilder: (context, selectableRegionState) {
+                        final items = List<ContextMenuButtonItem>.from(
+                          selectableRegionState.contextMenuButtonItems,
+                        );
+                        final selected = _selectedText;
+                        if (selected != null && selected.isNotEmpty) {
+                          items.insertAll(0, [
+                            ContextMenuButtonItem(
+                              label: 'Highlight',
+                              onPressed: () {
+                                ContextMenuController.removeAny();
+                                selectableRegionState.clearSelection();
+                                unawaited(_createHighlight(selected));
+                              },
+                            ),
+                            ContextMenuButtonItem(
+                              label: 'Add note',
+                              onPressed: () {
+                                ContextMenuController.removeAny();
+                                selectableRegionState.clearSelection();
+                                unawaited(
+                                  _createHighlight(
+                                    selected,
+                                    openNoteEditor: true,
+                                  ),
+                                );
+                              },
+                            ),
+                          ]);
+                        }
+                        return AdaptiveTextSelectionToolbar.buttonItems(
+                          anchors: selectableRegionState.contextMenuAnchors,
+                          buttonItems: items,
+                        );
+                      },
                       child: Html(
                         key: ObjectKey(_htmlKey),
                         anchorKey: _htmlKey,
-                        data: item.markup,
+                        data: markup,
                         style: {
                           'body': Style(
                             color: _paper.ink,
                             fontSize: FontSize(_font),
-                            fontFamily: 'serif',
-                            lineHeight: const LineHeight(1.55),
+                            fontFamily: _fontStyle.family,
+                            lineHeight: LineHeight(_lineHeight),
+                            textAlign: _textAlign.align,
+                            margin: Margins.zero,
+                            padding: HtmlPaddings.zero,
+                          ),
+                          'p': Style(
+                            color: _paper.ink,
+                            margin: Margins.only(bottom: _font * 0.65),
+                            textAlign: _textAlign.align,
+                          ),
+                          'h1': Style(
+                            color: _paper.ink,
+                            fontSize: FontSize(_font * 1.45),
+                            fontWeight: FontWeight.w700,
+                            lineHeight: const LineHeight(1.25),
+                            margin: Margins.only(top: 12, bottom: 16),
+                          ),
+                          'h2': Style(
+                            color: _paper.ink,
+                            fontSize: FontSize(_font * 1.25),
+                            fontWeight: FontWeight.w700,
+                            lineHeight: const LineHeight(1.3),
+                            margin: Margins.only(top: 14, bottom: 12),
+                          ),
+                          'h3': Style(
+                            color: _paper.ink,
+                            fontSize: FontSize(_font * 1.12),
+                            fontWeight: FontWeight.w600,
+                            margin: Margins.only(top: 12, bottom: 10),
+                          ),
+                          'blockquote': Style(
+                            color: _paper.muted,
+                            fontStyle: FontStyle.italic,
+                            margin: Margins.symmetric(
+                              vertical: 12,
+                              horizontal: 8,
+                            ),
+                            padding: HtmlPaddings.only(left: 14),
+                            border: Border(
+                              left: BorderSide(
+                                color: _paper.accent.withValues(alpha: 0.55),
+                                width: 3,
+                              ),
+                            ),
+                          ),
+                          'pre': Style(
+                            color: _paper.ink,
+                            fontFamily: 'monospace',
+                            fontSize: FontSize(_font * 0.88),
+                            backgroundColor: _paper.chrome,
+                            padding: HtmlPaddings.all(12),
+                          ),
+                          'code': Style(
+                            color: _paper.ink,
+                            fontFamily: 'monospace',
+                            fontSize: FontSize(_font * 0.88),
+                          ),
+                          'hr': Style(
+                            margin: Margins.symmetric(vertical: 20),
+                            border: Border(
+                              bottom: BorderSide(
+                                color: _paper.muted.withValues(alpha: 0.35),
+                              ),
+                            ),
                           ),
                           'a': Style(
-                            color: _paper.ink,
+                            color: _paper.accent,
                             textDecoration: TextDecoration.underline,
+                            textDecorationColor: _paper.accent.withValues(
+                              alpha: 0.65,
+                            ),
                           ),
                         },
                         extensions: [
@@ -366,11 +1615,52 @@ class _BookReaderState extends State<BookReader> {
                                   )];
                               return bytes == null
                                   ? const SizedBox.shrink()
-                                  : Image.memory(
-                                      bytes,
-                                      errorBuilder: (_, _, _) =>
-                                          const SizedBox.shrink(),
+                                  : Center(
+                                      child: Padding(
+                                        padding: const EdgeInsets.symmetric(
+                                          vertical: 12,
+                                        ),
+                                        child: Image.memory(
+                                          bytes,
+                                          fit: BoxFit.contain,
+                                          errorBuilder: (_, _, _) =>
+                                              const SizedBox.shrink(),
+                                        ),
+                                      ),
                                     );
+                            },
+                          ),
+                          TagExtension.inline(
+                            tagsToExtend: const {'mark'},
+                            builder: (extContext) {
+                              final id = extContext.attributes['data-hl'];
+                              final palette = _HighlightPalette.byName(
+                                extContext.attributes['data-color'] ?? 'yellow',
+                              );
+                              final hasNote =
+                                  extContext.attributes['data-has-note'] == '1';
+                              TapGestureRecognizer? recognizer;
+                              if (id != null) {
+                                recognizer = TapGestureRecognizer()
+                                  ..onTap = () => _openHighlightById(id);
+                                _recognizers.add(recognizer);
+                              }
+                              return TextSpan(
+                                text: extContext.element?.text ?? '',
+                                style: TextStyle(
+                                  backgroundColor: isDark
+                                      ? palette.darkTint
+                                      : palette.lightTint,
+                                  decoration: hasNote
+                                      ? TextDecoration.underline
+                                      : null,
+                                  decorationStyle: hasNote
+                                      ? TextDecorationStyle.dotted
+                                      : null,
+                                  decorationColor: _paper.accent,
+                                ),
+                                recognizer: recognizer,
+                              );
                             },
                           ),
                         ],
@@ -380,27 +1670,246 @@ class _BookReaderState extends State<BookReader> {
                           final index = _epub.sections.indexWhere(
                             (section) => section.path == path,
                           );
-                          if (index >= 0) _jump(index, link?.fragment);
+                          if (index >= 0) {
+                            _jump(
+                              index,
+                              anchor: link?.fragment,
+                              recordReturn: true,
+                            );
+                          }
                         },
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 36),
+                  _chapterFooter(),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    return ColoredBox(
+      color: _paper.page,
+      child: Stack(
+        children: [
+          Column(
+            children: [
+              if (!_distractionFree)
+                LinearProgressIndicator(
+                  value: _overallProgress,
+                  minHeight: 2.5,
+                  backgroundColor: _paper.chrome,
+                  valueColor: AlwaysStoppedAnimation(_paper.accent),
+                ),
+              Expanded(child: content),
+              if (_selectedText != null) _selectionActionBar(),
+              if (!_distractionFree)
+                _epubBottomBar(pct)
+              else
+                const SizedBox.shrink(),
+            ],
+          ),
+          if (_returnSpot != null && !_distractionFree)
+            Positioned(
+              left: 16,
+              bottom: 64,
+              child: ActionChip(
+                backgroundColor: _paper.chrome,
+                side: BorderSide(color: _paper.muted.withValues(alpha: 0.35)),
+                avatar: Icon(Icons.undo, size: 16, color: _paper.accent),
+                label: Text(
+                  'Back to ${_returnSpot!.label}',
+                  style: TextStyle(color: _paper.ink, fontSize: 12),
+                ),
+                onPressed: _returnToPreviousSpot,
+              ),
+            ),
+          if (_distractionFree)
+            Positioned(
+              top: 12,
+              right: 12,
+              child: SafeArea(
+                child: Material(
+                  color: _paper.chrome.withValues(alpha: 0.9),
+                  borderRadius: BorderRadius.circular(20),
+                  elevation: 1,
+                  child: IconButton(
+                    tooltip: 'Exit distraction-free mode',
+                    color: _paper.ink,
+                    onPressed: () => setState(() => _distractionFree = false),
+                    icon: const Icon(Icons.fullscreen_exit),
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _chapterFooter() {
+    final hasPrev = _section > 0;
+    final hasNext = _section + 1 < _epub.sections.length;
+    if (!hasPrev && !hasNext) return const SizedBox.shrink();
+    return Container(
+      padding: const EdgeInsets.only(top: 16, bottom: 20),
+      decoration: BoxDecoration(
+        border: Border(
+          top: BorderSide(color: _paper.muted.withValues(alpha: 0.25)),
+        ),
+      ),
+      child: Row(
+        children: [
+          if (hasPrev)
+            TextButton.icon(
+              style: TextButton.styleFrom(foregroundColor: _paper.accent),
+              onPressed: () => _jump(_section - 1),
+              icon: const Icon(Icons.arrow_back, size: 18),
+              label: const Text('Previous'),
+            ),
+          const Spacer(),
+          if (hasNext)
+            TextButton.icon(
+              style: TextButton.styleFrom(foregroundColor: _paper.accent),
+              onPressed: () => _jump(_section + 1),
+              iconAlignment: IconAlignment.end,
+              icon: const Icon(Icons.arrow_forward, size: 18),
+              label: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 260),
+                child: Text(
+                  'Next: ${_chapterTitleFor(_section + 1)}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _selectionActionBar() {
+    final selected = _selectedText;
+    if (selected == null) return const SizedBox.shrink();
+    return Container(
+      color: _paper.chrome,
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+      child: SafeArea(
+        top: false,
+        bottom: false,
+        child: Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            for (final option in _HighlightPalette.values)
+              InkWell(
+                customBorder: const CircleBorder(),
+                onTap: () => _createHighlight(selected, color: option.name),
+                child: Tooltip(
+                  message: 'Highlight ${option.label}',
+                  child: Container(
+                    width: 24,
+                    height: 24,
+                    decoration: BoxDecoration(
+                      color: option.swatch,
+                      shape: BoxShape.circle,
+                      border: Border.all(
+                        color: _paper.ink.withValues(alpha: 0.25),
                       ),
                     ),
                   ),
                 ),
               ),
+            TextButton.icon(
+              style: TextButton.styleFrom(foregroundColor: _paper.accent),
+              onPressed: () => _createHighlight(selected, openNoteEditor: true),
+              icon: const Icon(Icons.note_add_outlined, size: 18),
+              label: const Text('Add note'),
             ),
-          ),
-          _readerBar(
-            label: '${_section + 1} / ${_epub.sections.length}',
-            previous: _section > 0 ? () => _jump(_section - 1) : null,
-            next: _section + 1 < _epub.sections.length
-                ? () => _jump(_section + 1)
-                : null,
-            ink: _paper.ink,
-          ),
-        ],
+            TextButton.icon(
+              style: TextButton.styleFrom(foregroundColor: _paper.ink),
+              onPressed: () {
+                unawaited(Clipboard.setData(ClipboardData(text: selected)));
+                setState(() => _selectedText = null);
+                _showToast('Copied to clipboard');
+              },
+              icon: const Icon(Icons.copy, size: 16),
+              label: const Text('Copy'),
+            ),
+          ],
+        ),
       ),
     );
   }
+
+  Widget _epubBottomBar(int pct) => Container(
+    color: _paper.chrome,
+    child: SafeArea(
+      top: false,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+        child: Row(
+          children: [
+            IconButton(
+              tooltip: 'Previous section',
+              color: _paper.ink,
+              disabledColor: _paper.muted.withValues(alpha: 0.4),
+              onPressed: _section > 0 ? () => _jump(_section - 1) : null,
+              icon: const Icon(Icons.chevron_left),
+            ),
+            Expanded(
+              child: InkWell(
+                borderRadius: BorderRadius.circular(8),
+                onTap: () => _openReaderPanel(initialTab: 0),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 6,
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        '$pct% · ${_section + 1} / ${_epub.sections.length}',
+                        style: TextStyle(
+                          color: _paper.ink,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      if (_bookmarks.isNotEmpty || _highlights.isNotEmpty)
+                        Text(
+                          [
+                            if (_bookmarks.isNotEmpty)
+                              '${_bookmarks.length} bookmark${_bookmarks.length == 1 ? '' : 's'}',
+                            if (_highlights.isNotEmpty)
+                              '${_highlights.length} note${_highlights.length == 1 ? '' : 's'}',
+                          ].join(' · '),
+                          style: TextStyle(color: _paper.muted, fontSize: 11),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            IconButton(
+              tooltip: 'Next section',
+              color: _paper.ink,
+              disabledColor: _paper.muted.withValues(alpha: 0.4),
+              onPressed: _section + 1 < _epub.sections.length
+                  ? () => _jump(_section + 1)
+                  : null,
+              icon: const Icon(Icons.chevron_right),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
 
   Widget _pdfView() => Column(
     children: [
@@ -492,6 +2001,345 @@ class _BookReaderState extends State<BookReader> {
   );
 }
 
+class _HighlightNoteSheet extends StatefulWidget {
+  const _HighlightNoteSheet({
+    required this.initial,
+    required this.paper,
+    required this.onDelete,
+    required this.onSave,
+  });
+
+  final ReaderHighlight initial;
+  final _Paper paper;
+  final VoidCallback onDelete;
+  final void Function(String color, String note) onSave;
+
+  @override
+  State<_HighlightNoteSheet> createState() => _HighlightNoteSheetState();
+}
+
+class _HighlightNoteSheetState extends State<_HighlightNoteSheet> {
+  late final TextEditingController _controller;
+  late String _color;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.initial.note);
+    _color = widget.initial.color;
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final paper = widget.paper;
+    return SafeArea(
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(
+          24,
+          0,
+          24,
+          24 + MediaQuery.viewInsetsOf(context).bottom,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'Highlight & note',
+                    style: Theme.of(
+                      context,
+                    ).textTheme.titleLarge?.copyWith(color: paper.ink),
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Delete highlight',
+                  color: paper.muted,
+                  onPressed: widget.onDelete,
+                  icon: const Icon(Icons.delete_outline),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: paper.page,
+                borderRadius: BorderRadius.circular(10),
+                border: Border(
+                  left: BorderSide(
+                    color: _HighlightPalette.byName(_color).swatch,
+                    width: 4,
+                  ),
+                ),
+              ),
+              child: Text(
+                widget.initial.text,
+                maxLines: 4,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: paper.ink,
+                  fontStyle: FontStyle.italic,
+                  height: 1.4,
+                ),
+              ),
+            ),
+            const SizedBox(height: 14),
+            Row(
+              children: [
+                Text('Color', style: TextStyle(color: paper.muted)),
+                const SizedBox(width: 12),
+                for (final option in _HighlightPalette.values)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 10),
+                    child: InkWell(
+                      customBorder: const CircleBorder(),
+                      onTap: () => setState(() => _color = option.name),
+                      child: Semantics(
+                        label: option.label,
+                        selected: _color == option.name,
+                        child: Container(
+                          width: 28,
+                          height: 28,
+                          decoration: BoxDecoration(
+                            color: option.swatch,
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: _color == option.name
+                                  ? paper.ink
+                                  : Colors.transparent,
+                              width: 2.5,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 14),
+            TextField(
+              controller: _controller,
+              maxLines: 4,
+              minLines: 2,
+              style: TextStyle(color: paper.ink),
+              decoration: InputDecoration(
+                labelText: 'Note',
+                hintText: 'Add a thought or margin note…',
+                labelStyle: TextStyle(color: paper.muted),
+                hintStyle: TextStyle(color: paper.muted),
+              ),
+            ),
+            const SizedBox(height: 16),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                TextButton(
+                  onPressed: () => Navigator.pop(context),
+                  child: const Text('Cancel'),
+                ),
+                const SizedBox(width: 8),
+                FilledButton(
+                  onPressed: () =>
+                      widget.onSave(_color, _controller.text.trim()),
+                  child: const Text('Save'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _SearchSheet extends StatefulWidget {
+  const _SearchSheet({
+    required this.paper,
+    required this.search,
+    required this.chapterTitle,
+    required this.onSelect,
+  });
+
+  final _Paper paper;
+  final List<_SearchHit> Function(String query) search;
+  final String Function(int section) chapterTitle;
+  final ValueChanged<_SearchHit> onSelect;
+
+  @override
+  State<_SearchSheet> createState() => _SearchSheetState();
+}
+
+class _SearchSheetState extends State<_SearchSheet> {
+  final _controller = TextEditingController();
+  var _query = '';
+  var _results = <_SearchHit>[];
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final paper = widget.paper;
+    return SafeArea(
+      child: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
+            child: TextField(
+              controller: _controller,
+              autofocus: true,
+              style: TextStyle(color: paper.ink),
+              decoration: InputDecoration(
+                labelText: 'Search in book',
+                hintText: 'Word or phrase',
+                prefixIcon: const Icon(Icons.search),
+                suffixIcon: _query.isEmpty
+                    ? null
+                    : IconButton(
+                        tooltip: 'Clear search',
+                        onPressed: () {
+                          _controller.clear();
+                          setState(() {
+                            _query = '';
+                            _results = [];
+                          });
+                        },
+                        icon: const Icon(Icons.close),
+                      ),
+              ),
+              onChanged: (value) {
+                setState(() {
+                  _query = value.trim();
+                  _results = _query.length >= 2 ? widget.search(_query) : [];
+                });
+              },
+            ),
+          ),
+          if (_query.length >= 2)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  _results.isEmpty
+                      ? 'No matches for “$_query”'
+                      : '${_results.length}${_results.length == 100 ? '+' : ''} match${_results.length == 1 ? '' : 'es'}',
+                  style: TextStyle(fontSize: 12, color: paper.muted),
+                ),
+              ),
+            ),
+          Expanded(
+            child: ListView.separated(
+              itemCount: _results.length,
+              separatorBuilder: (_, _) => const Divider(height: 1),
+              itemBuilder: (context, index) {
+                final hit = _results[index];
+                return ListTile(
+                  title: Text(
+                    widget.chapterTitle(hit.section),
+                    style: const TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  subtitle: Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Text.rich(
+                      TextSpan(
+                        style: TextStyle(color: paper.muted),
+                        children: [
+                          TextSpan(text: hit.before),
+                          TextSpan(
+                            text: hit.match,
+                            style: TextStyle(
+                              color: paper.ink,
+                              fontWeight: FontWeight.w700,
+                              backgroundColor: _HighlightPalette
+                                  .values
+                                  .first
+                                  .swatch
+                                  .withValues(alpha: 0.35),
+                            ),
+                          ),
+                          TextSpan(text: hit.after),
+                        ],
+                      ),
+                      maxLines: 3,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  onTap: () => widget.onSelect(hit),
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _AutoScrollTocList extends StatefulWidget {
+  const _AutoScrollTocList({
+    required this.initialIndex,
+    required this.itemCount,
+    required this.itemBuilder,
+  });
+
+  final int initialIndex;
+  final int itemCount;
+  final IndexedWidgetBuilder itemBuilder;
+
+  @override
+  State<_AutoScrollTocList> createState() => _AutoScrollTocListState();
+}
+
+class _AutoScrollTocListState extends State<_AutoScrollTocList> {
+  final _controller = ScrollController();
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.initialIndex > 2) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !_controller.hasClients) return;
+        final target = ((widget.initialIndex - 2) * 52.0).clamp(
+          0.0,
+          _controller.position.maxScrollExtent,
+        );
+        _controller.jumpTo(target);
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => ListView.builder(
+    controller: _controller,
+    padding: const EdgeInsets.symmetric(vertical: 8),
+    itemCount: widget.itemCount,
+    itemBuilder: widget.itemBuilder,
+  );
+}
+
 class _Contents extends StatelessWidget {
   const _Contents({required this.children});
   final List<Widget> children;
@@ -515,12 +2363,159 @@ class _Contents extends StatelessWidget {
 }
 
 typedef _Heading = ({String title, int section, int depth, String? anchor});
-typedef _Section = ({String path, String markup});
+typedef _Section = ({String path, String markup, String plainText, int length});
+typedef _SearchHit = ({
+  int section,
+  double fraction,
+  String before,
+  String match,
+  String after,
+});
 typedef _EpubContents = ({
   List<_Section> sections,
   List<_Heading> headings,
+  List<int> sectionStarts,
+  int totalLength,
   Map<String, Uint8List> images,
 });
+
+const _htmlVoidTags = {
+  'area',
+  'base',
+  'br',
+  'col',
+  'embed',
+  'hr',
+  'img',
+  'input',
+  'link',
+  'meta',
+  'param',
+  'source',
+  'track',
+  'wbr',
+};
+
+final _selfClosingTagPattern = RegExp(
+  r'<([a-zA-Z][a-zA-Z0-9:-]*)(\s[^<>]*?)?/>',
+);
+
+/// Expands XHTML self-closing non-void tags (such as `<a id="ch1"/>`) so the
+/// HTML5 parser does not leave them unclosed across the rest of the section.
+String _expandSelfClosingXhtml(String markup) =>
+    markup.replaceAllMapped(_selfClosingTagPattern, (match) {
+      final tag = match.group(1)!;
+      if (_htmlVoidTags.contains(tag.toLowerCase())) return match.group(0)!;
+      final attrs = match.group(2) ?? '';
+      return '<$tag$attrs></$tag>';
+    });
+
+String _normalizeWhitespace(String input) =>
+    input.replaceAll(RegExp(r'\s+'), ' ').trim();
+
+String _injectHighlights(String markup, List<ReaderHighlight> highlights) {
+  if (highlights.isEmpty) return markup;
+  final fragment = html.parseFragment(markup);
+  for (final hl in highlights) {
+    final needle = _normalizeWhitespace(hl.text);
+    if (needle.isEmpty) continue;
+    _wrapHighlightInDom(fragment, needle, hl);
+  }
+  return fragment.outerHtml;
+}
+
+void _wrapHighlightInDom(dom.Node root, String needle, ReaderHighlight hl) {
+  final textNodes = <dom.Text>[];
+  void collect(dom.Node node) {
+    if (node is dom.Element && node.localName == 'mark') return;
+    if (node is dom.Text) {
+      textNodes.add(node);
+      return;
+    }
+    for (final child in node.nodes) {
+      collect(child);
+    }
+  }
+
+  collect(root);
+  if (textNodes.isEmpty) return;
+
+  final buffer = StringBuffer();
+  final nodeForChar = <int>[];
+  final offsetForChar = <int>[];
+  var prevSpace = true;
+
+  for (var n = 0; n < textNodes.length; n++) {
+    final data = textNodes[n].data;
+    for (var i = 0; i < data.length; i++) {
+      final ch = data[i];
+      final isSpace = ch.trim().isEmpty;
+      if (isSpace) {
+        if (prevSpace) continue;
+        prevSpace = true;
+        buffer.write(' ');
+        nodeForChar.add(n);
+        offsetForChar.add(i);
+      } else {
+        prevSpace = false;
+        buffer.write(ch);
+        nodeForChar.add(n);
+        offsetForChar.add(i);
+      }
+    }
+  }
+
+  final flat = buffer.toString();
+  var matchStart = -1;
+  var searchFrom = 0;
+  for (var occ = 0; occ <= hl.occurrence; occ++) {
+    final idx = flat.indexOf(needle, searchFrom);
+    if (idx < 0) break;
+    matchStart = idx;
+    searchFrom = idx + needle.length;
+  }
+  if (matchStart < 0) return;
+
+  final matchEnd = matchStart + needle.length - 1;
+  final firstNodeIdx = nodeForChar[matchStart];
+  final lastNodeIdx = nodeForChar[matchEnd];
+
+  for (var n = lastNodeIdx; n >= firstNodeIdx; n--) {
+    final textNode = textNodes[n];
+    final parent = textNode.parentNode;
+    if (parent == null) continue;
+    final data = textNode.data;
+    final start = n == firstNodeIdx ? offsetForChar[matchStart] : 0;
+    final end = n == lastNodeIdx ? offsetForChar[matchEnd] + 1 : data.length;
+    if (start >= end || start < 0 || end > data.length) continue;
+
+    final before = data.substring(0, start);
+    final middle = data.substring(start, end);
+    final after = data.substring(end);
+
+    final replacement = <dom.Node>[];
+    if (before.isNotEmpty) replacement.add(dom.Text(before));
+    if (n == firstNodeIdx) {
+      replacement.add(
+        dom.Element.tag('span')..attributes['id'] = 'hl-${hl.id}',
+      );
+    }
+    final mark = dom.Element.tag('mark')
+      ..attributes['data-hl'] = hl.id
+      ..attributes['data-color'] = hl.color
+      ..attributes['data-has-note'] = hl.note.isNotEmpty ? '1' : '0'
+      ..append(dom.Text(middle));
+    replacement.add(mark);
+    if (after.isNotEmpty) replacement.add(dom.Text(after));
+
+    final insertIndex = parent.nodes.indexOf(textNode);
+    if (insertIndex < 0) continue;
+    textNode.remove();
+    for (var k = 0; k < replacement.length; k++) {
+      parent.nodes.insert(insertIndex + k, replacement[k]);
+    }
+  }
+}
 
 String? _assetPath(String base, String? link) {
   if (link == null || link.isEmpty) return null;
@@ -545,20 +2540,23 @@ Future<_EpubContents> _parseEpub(Uint8List bytes) async {
     for (final entry in content.html.entries) _epubPath(entry.key): entry.value,
   };
   final package = book.schema?.package;
-  final hrefs = {
-    for (final item in package?.manifest?.items ?? <EpubManifestItem>[])
-      item.id: item.href,
-  };
-  final paths = <String>{
+  final manifestItems = package?.manifest?.items ?? <EpubManifestItem>[];
+  final hrefs = {for (final item in manifestItems) item.id: item.href};
+  final spinePaths = <String>{
     for (final item in package?.spine?.items ?? <EpubSpineItemRef>[])
       if (hrefs[item.idRef] case final href?) _epubPath(href),
   };
-  if (paths.isEmpty) paths.addAll(files.keys);
+  if (spinePaths.isEmpty) spinePaths.addAll(files.keys);
+
   final sections = <_Section>[];
-  for (final path in paths) {
+  final sectionStarts = <int>[];
+  var totalLength = 0;
+
+  for (final path in spinePaths) {
     final file = files[path];
     if (file == null) continue;
-    final doc = html.parse(await file.readContentAsText());
+    final raw = await file.readContentAsText();
+    final doc = html.parse(_expandSelfClosingXhtml(raw));
     final body = doc.body;
     if (body == null) continue;
     for (final svg in body.querySelectorAll('svg')) {
@@ -579,25 +2577,60 @@ Future<_EpubContents> _parseEpub(Uint8List bytes) async {
     )) {
       node.remove();
     }
+    for (final anchor in body.querySelectorAll('a')) {
+      final href = anchor.attributes['href']?.trim() ?? '';
+      if (href.isNotEmpty) continue;
+      final span = dom.Element.tag('span');
+      if (anchor.attributes['id'] case final id? when id.isNotEmpty) {
+        span.attributes['id'] = id;
+      }
+      for (final child in List<dom.Node>.from(anchor.nodes)) {
+        span.append(child);
+      }
+      anchor.replaceWith(span);
+    }
     for (final node in body.querySelectorAll('[style]')) {
       node.attributes.remove('style');
     }
-    sections.add((path: path, markup: body.innerHtml));
+    final plainText = _normalizeWhitespace(body.text);
+    final length = math.max(plainText.length, 1);
+    sectionStarts.add(totalLength);
+    totalLength += length;
+    sections.add((
+      path: path,
+      markup: body.innerHtml,
+      plainText: plainText,
+      length: length,
+    ));
   }
   if (sections.isEmpty) {
     throw const FormatException('EPUB without readable sections.');
   }
+
   final headings = <_Heading>[];
-  void addHeadings(List<EpubNavigationPoint> items, int depth) {
+  final tocId = package?.spine?.tableOfContents;
+  final tocBasePath = tocId != null && hrefs[tocId] != null
+      ? _epubPath(hrefs[tocId]!)
+      : '';
+
+  void addNcxHeadings(List<EpubNavigationPoint> items, int depth) {
     for (final item in items) {
       if (item.content?.source case final source?) {
         final parts = source.split('#');
-        final path = _epubPath(parts.first);
-        final section = sections.indexWhere((entry) => entry.path == path);
+        final resolved = tocBasePath.isNotEmpty
+            ? _assetPath(tocBasePath, parts.first)
+            : null;
+        final direct = _epubPath(parts.first);
+        var section = resolved != null
+            ? sections.indexWhere((entry) => entry.path == resolved)
+            : -1;
+        if (section < 0) {
+          section = sections.indexWhere((entry) => entry.path == direct);
+        }
         if (section >= 0) {
           headings.add((
             title:
-                item.navigationLabels.firstOrNull?.text ??
+                item.navigationLabels.firstOrNull?.text?.trim() ??
                 'Section ${section + 1}',
             section: section,
             depth: depth,
@@ -605,11 +2638,78 @@ Future<_EpubContents> _parseEpub(Uint8List bytes) async {
           ));
         }
       }
-      addHeadings(item.childNavigationPoints, depth + 1);
+      addNcxHeadings(item.childNavigationPoints, depth + 1);
     }
   }
 
-  addHeadings(book.schema?.navigation?.navMap?.points ?? [], 0);
+  addNcxHeadings(book.schema?.navigation?.navMap?.points ?? [], 0);
+
+  // EPUB 3 nav.xhtml fallback when no NCX navMap is present.
+  if (headings.isEmpty) {
+    final navItem = manifestItems.where((item) {
+      final props = item.properties?.split(RegExp(r'\s+')) ?? const <String>[];
+      return props.contains('nav');
+    }).firstOrNull;
+    if (navItem?.href case final navHref?) {
+      final navPath = _epubPath(navHref);
+      final navFile = files[navPath];
+      if (navFile != null) {
+        final navDoc = html.parse(
+          _expandSelfClosingXhtml(await navFile.readContentAsText()),
+        );
+        final navElement =
+            navDoc
+                .querySelectorAll('nav')
+                .where(
+                  (el) =>
+                      (el.attributes['epub:type'] ?? '').contains('toc') ||
+                      (el.attributes['type'] ?? '').contains('toc'),
+                )
+                .firstOrNull ??
+            navDoc.querySelector('nav');
+        void walkList(dom.Element? list, int depth) {
+          if (list == null) return;
+          for (final li in list.children.where((c) => c.localName == 'li')) {
+            final link = li.children
+                .where((c) => c.localName == 'a')
+                .firstOrNull;
+            if (link != null) {
+              final href = link.attributes['href'];
+              if (href != null && href.isNotEmpty) {
+                final parts = href.split('#');
+                final resolved =
+                    _assetPath(navPath, parts.first) ?? _epubPath(parts.first);
+                final section = sections.indexWhere(
+                  (entry) => entry.path == resolved,
+                );
+                if (section >= 0) {
+                  final label = _normalizeWhitespace(link.text);
+                  headings.add((
+                    title: label.isEmpty ? 'Section ${section + 1}' : label,
+                    section: section,
+                    depth: depth,
+                    anchor: parts.length > 1
+                        ? Uri.decodeComponent(parts.last)
+                        : null,
+                  ));
+                }
+              }
+            }
+            for (final nested in li.children.where(
+              (c) => c.localName == 'ol' || c.localName == 'ul',
+            )) {
+              walkList(nested, depth + 1);
+            }
+          }
+        }
+
+        if (navElement != null) {
+          walkList(navElement.querySelector('ol, ul'), 0);
+        }
+      }
+    }
+  }
+
   if (headings.isEmpty) {
     for (var i = 0; i < sections.length; i++) {
       headings.add((
@@ -623,6 +2723,8 @@ Future<_EpubContents> _parseEpub(Uint8List bytes) async {
   return (
     sections: sections,
     headings: headings,
+    sectionStarts: sectionStarts,
+    totalLength: totalLength,
     images: {
       for (final file in content.images.entries)
         _epubPath(file.key): Uint8List.fromList(
