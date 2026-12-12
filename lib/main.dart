@@ -153,7 +153,9 @@ class _HomeState extends State<_Home> {
         _loading = false;
       });
       if (restoring &&
-          (error is SocketException || error is TimeoutException)) {
+          (error is SocketException ||
+              error is TimeoutException ||
+              error is CalibreException && error.isGatewayUnavailable)) {
         await _showDownloadsIfAvailable(request);
       }
     }
