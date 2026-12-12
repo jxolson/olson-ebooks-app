@@ -6,12 +6,79 @@ import 'package:html/parser.dart' as html;
 
 import 'opds.dart';
 
-class ServerSettings {
-  ServerSettings(String url, this.username, this.password) : base = _parse(url);
+enum ServerRoute {
+  lan('LAN'),
+  tailscale('Tailscale');
 
-  final Uri base;
+  const ServerRoute(this.label);
+  final String label;
+}
+
+class ServerSettings {
+  ServerSettings(
+    String lanUrl,
+    String username,
+    String password, {
+    String? tailscaleUrl,
+    ServerRoute route = ServerRoute.lan,
+    Uri? libraryId,
+  }) : this._routes(
+         _parse(lanUrl),
+         tailscaleUrl == null || tailscaleUrl.trim().isEmpty
+             ? null
+             : _parse(tailscaleUrl),
+         username,
+         password,
+         route,
+         libraryId,
+       );
+
+  ServerSettings._routes(
+    this.lan,
+    this.tailscale,
+    this.username,
+    this.password,
+    ServerRoute route,
+    Uri? libraryId,
+  ) : route = tailscale == null ? ServerRoute.lan : route,
+      libraryId = libraryId ?? lan;
+
+  final Uri lan;
+  final Uri? tailscale;
+  final ServerRoute route;
+  final Uri libraryId;
   final String username;
   final String password;
+
+  Uri get base => route == ServerRoute.tailscale ? tailscale! : lan;
+
+  ServerSettings withRoute(ServerRoute route) => ServerSettings._routes(
+    lan,
+    tailscale,
+    username,
+    password,
+    route,
+    libraryId,
+  );
+
+  ServerSettings keepingLibraryOf(ServerSettings? previous) {
+    if (previous == null ||
+        (lan != previous.lan &&
+            lan != previous.tailscale &&
+            (tailscale == null ||
+                (tailscale != previous.lan &&
+                    tailscale != previous.tailscale)))) {
+      return this;
+    }
+    return ServerSettings._routes(
+      lan,
+      tailscale,
+      username,
+      password,
+      route,
+      previous.libraryId,
+    );
+  }
 
   static Uri _parse(String input) {
     final url = Uri.parse(input.trim());
@@ -41,11 +108,11 @@ class CalibreException implements Exception {
 }
 
 class CalibreClient {
-  CalibreClient(this.settings)
-    : _http = HttpClient()..connectionTimeout = const Duration(seconds: 12);
+  CalibreClient(this.settings) : _http = HttpClient();
 
   final ServerSettings settings;
   final HttpClient _http;
+  static const _connectTimeout = Duration(seconds: 12);
   static const _timeout = Duration(seconds: 25);
 
   Uri get catalog => settings.base.resolve('opds');
@@ -73,7 +140,7 @@ class CalibreClient {
     }
     final request = await _http
         .openUrl(form == null ? 'GET' : 'POST', uri)
-        .timeout(_timeout);
+        .timeout(_connectTimeout);
     request.followRedirects = false;
     if (basic && settings.username.isNotEmpty) {
       final credentials = base64Encode(
@@ -146,7 +213,13 @@ class CalibreClient {
   Future<CatalogFeed> feed(Uri uri) async {
     final (effective, response) = await _get(uri, basic: true);
     await _requireOk(response);
-    return CatalogFeed.parse(await _text(response), effective);
+    try {
+      return CatalogFeed.parse(await _text(response), effective);
+    } on FormatException {
+      throw const CalibreException(
+        'The server did not return an OPDS catalog. Check the Calibre-Web server URL.',
+      );
+    }
   }
 
   Future<Uint8List> cover(Uri uri) async {

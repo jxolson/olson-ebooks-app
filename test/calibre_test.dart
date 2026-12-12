@@ -43,6 +43,9 @@ void main() {
         } else if (path == '/books/opds/redirect') {
           response.redirect(Uri.parse('https://outside.example/other'));
           return;
+        } else if (path == '/books/opds/login-page') {
+          response.headers.contentType = ContentType.html;
+          response.write('<!doctype html><html><input type="password">');
         } else if (path == epub.url.path) {
           response.headers.contentType = ContentType('application', 'epub+zip');
           response.add([4, 2]);
@@ -142,6 +145,34 @@ void main() {
         throwsA(isA<CalibreException>()),
       );
       expect(events, ['GET /books/opds/redirect']);
+    },
+  );
+
+  test(
+    'distinguishes an authentication error from a non-OPDS response',
+    () async {
+      final anonymous = CalibreClient(ServerSettings('$origin/books', '', ''));
+      addTearDown(anonymous.close);
+      await expectLater(
+        anonymous.feed(anonymous.catalog),
+        throwsA(
+          isA<CalibreException>().having(
+            (error) => error.message,
+            'message',
+            contains('Sign-in failed'),
+          ),
+        ),
+      );
+      await expectLater(
+        client.feed(client.catalog.resolve('opds/login-page')),
+        throwsA(
+          isA<CalibreException>().having(
+            (error) => error.message,
+            'message',
+            contains('did not return an OPDS catalog'),
+          ),
+        ),
+      );
     },
   );
 
