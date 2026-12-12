@@ -12,6 +12,7 @@ void main() {
   late String origin;
   late BookFormat epub;
   late bool smtp;
+  late String sendControls;
   late List<String> events;
 
   setUp(() async {
@@ -26,6 +27,7 @@ void main() {
       Uri.parse('$origin/books/opds/download/7/epub/'),
     );
     smtp = false;
+    sendControls = '';
     events = [];
     server.listen((request) async {
       final response = request.response;
@@ -81,7 +83,12 @@ void main() {
         if (smtp) {
           response.write('<input name="csrf_token" value="updated-token">');
         }
-      } else if (path == '/books/send/7/epub/0' &&
+        response.write(sendControls);
+      } else if ([
+            '/books/send/7/epub/0',
+            '/books/send/7/mobi/1',
+            '/books/send/7/Epub/2',
+          ].contains(path) &&
           request.method == 'POST' &&
           cookie == 'logged-in') {
         final form = Uri.splitQueryString(
@@ -131,6 +138,82 @@ void main() {
       final target = File('${folder.path}/book.epub');
       await client.download(epub, target);
       expect(await target.readAsBytes(), [4, 2]);
+    },
+  );
+
+  test('discovers scoped send actions, labels and conversion IDs', () async {
+    sendControls =
+        '''
+      <button class="sendbtn-form" data-href="/books/send/7/epub/0">Send EPUB</button>
+      <a class="sendbtn-form" data-href="../send/7/mobi/1"> Convert MOBI
+        to EPUB </a>
+      <a class="sendbtn-form" data-href="$origin/books/send/7/Epub/2"></a>
+      <a class="sendbtn-form" data-href="/books/send/7/epub/0">Duplicate</a>
+      <a class="sendbtn-form" data-href="/books/send/8/epub/1">Other book</a>
+      <a class="sendbtn-form" data-href="/send/7/epub/1">Other base</a>
+      <a class="sendbtn-form" data-href="https://outside.example/books/send/7/epub/4">Other origin</a>
+      <a class="sendbtn-form" data-href="/books/send/7/epub/nope">Invalid</a>
+      <a data-href="/books/send/7/epub/3">Not a send control</a>
+    ''';
+    final options = await client.sendOptions(epub);
+    expect(options.map((o) => (o.format, o.convert, o.label, o.actionPath)), [
+      ('EPUB', 0, 'Send EPUB', '/books/send/7/epub/0'),
+      ('MOBI', 1, 'Convert MOBI to EPUB', '/books/send/7/mobi/1'),
+      ('EPUB', 2, 'Send EPUB', '/books/send/7/Epub/2'),
+    ]);
+  });
+
+  test('posts the advertised action for a chosen conversion', () async {
+    smtp = true;
+    sendControls = '''
+      <a class="sendbtn-form" data-href="/books/send/7/mobi/1">Convert MOBI</a>
+      <a class="sendbtn-form" data-href="/books/send/7/Epub/2">Convert AZW3</a>
+    ''';
+    final mobi = BookFormat(
+      'MOBI',
+      'application/x-mobipocket-ebook',
+      Uri.parse('$origin/books/opds/download/7/mobi/'),
+    );
+    final azw3 = BookFormat(
+      'AZW3',
+      'application/octet-stream',
+      Uri.parse('$origin/books/opds/download/7/azw3/'),
+    );
+    expect(await client.sendOptions(mobi), hasLength(2));
+    expect(await client.sendToReader(mobi, convert: 1), 'Book queued');
+    expect(await client.sendToReader(azw3, convert: 2), 'Book queued');
+    expect(events, [
+      'GET /books/login',
+      'POST /books/login',
+      'GET /books/book/7',
+      'POST /books/send/7/mobi/1',
+      'GET /books/login',
+      'POST /books/login',
+      'GET /books/book/7',
+      'POST /books/send/7/Epub/2',
+    ]);
+  });
+
+  test(
+    'returns no options and does not post an unadvertised conversion',
+    () async {
+      final unrelated = BookFormat(
+        'EPUB',
+        epub.mime,
+        Uri.parse('$origin/other'),
+      );
+      expect(await client.sendOptions(unrelated), isEmpty);
+      expect(events, isEmpty);
+      expect(await client.sendOptions(epub), isEmpty);
+      await expectLater(
+        client.sendToReader(epub, convert: 1),
+        throwsA(isA<CalibreException>()),
+      );
+      expect(events, [
+        'GET /books/login',
+        'POST /books/login',
+        'GET /books/book/7',
+      ]);
     },
   );
 

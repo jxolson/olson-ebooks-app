@@ -82,6 +82,23 @@ class LocalBook {
   File get file => File(
     paths.join(folder.path, storedFilename ?? 'book.${format.toLowerCase()}'),
   );
+
+  Future<File> prepareShareCopy() async {
+    final root = await Directory(
+      paths.join((await getTemporaryDirectory()).path, 'olson-shares'),
+    ).create(recursive: true);
+    await for (final previous in root.list(followLinks: false)) {
+      await previous.delete(recursive: true);
+    }
+    final share = await root.createTemp();
+    try {
+      return await file.copy(paths.join(share.path, filename));
+    } on FileSystemException {
+      await share.delete(recursive: true);
+      rethrow;
+    }
+  }
+
   File get _progress => File(paths.join(folder.path, 'progress.json'));
 
   Future<Map<String, dynamic>> readProgress() async {

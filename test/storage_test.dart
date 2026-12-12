@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:olson_ebooks/calibre.dart';
 import 'package:olson_ebooks/opds.dart';
 import 'package:olson_ebooks/storage.dart';
+import 'package:path/path.dart' as paths;
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -42,6 +43,53 @@ void main() {
     final listed = (await library.list()).single;
     expect(listed.title, entry.title);
     expect(listed.file.path, book.file.path);
+  });
+
+  test(
+    'prepares a titled share copy without moving the offline book',
+    () async {
+      final folder = await Directory.systemTemp.createTemp('olson-book-');
+      addTearDown(() => folder.delete(recursive: true));
+      final book = LocalBook(
+        folder,
+        'Pride: Prejudice?',
+        'Jane Austen',
+        'EPUB',
+        'application/epub+zip',
+      );
+      await book.file.writeAsString('ebook data');
+
+      final first = await book.prepareShareCopy();
+      expect(paths.basename(first.path), 'Pride_ Prejudice_.epub');
+      expect(paths.basename(first.parent.parent.path), 'olson-shares');
+      expect(await first.readAsString(), 'ebook data');
+
+      final looseFile = File(paths.join(first.parent.parent.path, 'leftover'));
+      await looseFile.writeAsString('old share');
+      final second = await book.prepareShareCopy();
+      expect(paths.basename(second.path), book.filename);
+      expect(first.parent.path, isNot(second.parent.path));
+      expect(await first.parent.exists(), isFalse);
+      expect(await looseFile.exists(), isFalse);
+      expect(await second.readAsString(), 'ebook data');
+      expect(await book.file.readAsString(), 'ebook data');
+    },
+  );
+
+  test('reports a missing source file when preparing a share copy', () async {
+    final folder = await Directory.systemTemp.createTemp('olson-book-');
+    addTearDown(() => folder.delete(recursive: true));
+    final book = LocalBook(
+      folder,
+      'Missing',
+      '',
+      'EPUB',
+      'application/epub+zip',
+    );
+    await expectLater(
+      book.prepareShareCopy(),
+      throwsA(isA<FileSystemException>()),
+    );
   });
 
   test(
