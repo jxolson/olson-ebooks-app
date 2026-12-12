@@ -101,9 +101,12 @@ class ServerSettings {
 }
 
 class CalibreException implements Exception {
-  const CalibreException(this.message);
+  const CalibreException(this.message, {this.statusCode});
 
   final String message;
+  final int? statusCode;
+
+  bool get isGatewayUnavailable => statusCode == 502 || statusCode == 504;
 
   @override
   String toString() => message;
@@ -248,7 +251,7 @@ class CalibreClient {
         'The server could not find this item. Check the server address or refresh the library.',
       429 => 'Too many attempts. Wait a moment and try again.',
       _ => 'The server returned HTTP ${response.statusCode}.',
-    });
+    }, statusCode: response.statusCode);
   }
 
   Future<String> _text(HttpClientResponse response) =>
