@@ -2462,12 +2462,24 @@ String _injectHighlights(String markup, List<ReaderHighlight> highlights) {
   for (final hl in ordered) {
     final needle = _normalizeWhitespace(hl.text);
     if (needle.isEmpty) continue;
-    _wrapHighlightInDom(fragment, needle, hl);
+    if (!_wrapHighlightInDom(
+      fragment,
+      needle,
+      hl,
+      breakTags: _blockBreakTags,
+    )) {
+      _wrapHighlightInDom(fragment, needle, hl, breakTags: const {'br'});
+    }
   }
   return fragment.outerHtml;
 }
 
-void _wrapHighlightInDom(dom.Node root, String needle, ReaderHighlight hl) {
+bool _wrapHighlightInDom(
+  dom.Node root,
+  String needle,
+  ReaderHighlight hl, {
+  required Set<String> breakTags,
+}) {
   final textNodes = <dom.Text>[];
   final nodeInMark = <bool>[];
   final spaceBefore = <bool>[];
@@ -2485,7 +2497,7 @@ void _wrapHighlightInDom(dom.Node root, String needle, ReaderHighlight hl) {
     }
     final isBreak =
         node is dom.Element &&
-        _blockBreakTags.contains(node.localName?.toLowerCase());
+        breakTags.contains(node.localName?.toLowerCase());
     if (isBreak) pendingBreak = true;
     for (final child in node.nodes) {
       collect(child, nextInsideMark);
@@ -2494,7 +2506,7 @@ void _wrapHighlightInDom(dom.Node root, String needle, ReaderHighlight hl) {
   }
 
   collect(root, false);
-  if (textNodes.isEmpty) return;
+  if (textNodes.isEmpty) return false;
 
   final buffer = StringBuffer();
   final nodeForChar = <int>[];
@@ -2536,7 +2548,7 @@ void _wrapHighlightInDom(dom.Node root, String needle, ReaderHighlight hl) {
     matchStart = idx;
     searchFrom = idx + needle.length;
   }
-  if (matchStart < 0) return;
+  if (matchStart < 0) return false;
 
   final matchEnd = matchStart + needle.length - 1;
   final firstNodeIdx = nodeForChar[matchStart];
@@ -2580,6 +2592,7 @@ void _wrapHighlightInDom(dom.Node root, String needle, ReaderHighlight hl) {
       parent.nodes.insert(insertIndex + k, replacement[k]);
     }
   }
+  return true;
 }
 
 String? _assetPath(String base, String? link) {
