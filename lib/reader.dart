@@ -2413,8 +2413,46 @@ String _expandSelfClosingXhtml(String markup) =>
       return '<$tag$attrs></$tag>';
     });
 
+const _blockBreakTags = {
+  'br',
+  'p',
+  'div',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'li',
+  'blockquote',
+  'pre',
+  'tr',
+  'hr',
+};
+
 String _normalizeWhitespace(String input) =>
     input.replaceAll(RegExp(r'\s+'), ' ').trim();
+
+String _extractPlainText(dom.Node root) {
+  final buffer = StringBuffer();
+  void walk(dom.Node node) {
+    if (node is dom.Text) {
+      buffer.write(node.data);
+      return;
+    }
+    final isBreak =
+        node is dom.Element &&
+        _blockBreakTags.contains(node.localName?.toLowerCase());
+    if (isBreak) buffer.write(' ');
+    for (final child in node.nodes) {
+      walk(child);
+    }
+    if (isBreak) buffer.write(' ');
+  }
+
+  walk(root);
+  return _normalizeWhitespace(buffer.toString());
+}
 
 String _injectHighlights(String markup, List<ReaderHighlight> highlights) {
   if (highlights.isEmpty) return markup;
@@ -2432,17 +2470,27 @@ String _injectHighlights(String markup, List<ReaderHighlight> highlights) {
 void _wrapHighlightInDom(dom.Node root, String needle, ReaderHighlight hl) {
   final textNodes = <dom.Text>[];
   final nodeInMark = <bool>[];
+  final spaceBefore = <bool>[];
+  var pendingBreak = false;
+
   void collect(dom.Node node, bool insideMark) {
     final nextInsideMark =
         insideMark || (node is dom.Element && node.localName == 'mark');
     if (node is dom.Text) {
       textNodes.add(node);
       nodeInMark.add(nextInsideMark);
+      spaceBefore.add(pendingBreak);
+      pendingBreak = false;
       return;
     }
+    final isBreak =
+        node is dom.Element &&
+        _blockBreakTags.contains(node.localName?.toLowerCase());
+    if (isBreak) pendingBreak = true;
     for (final child in node.nodes) {
       collect(child, nextInsideMark);
     }
+    if (isBreak) pendingBreak = true;
   }
 
   collect(root, false);
@@ -2454,6 +2502,12 @@ void _wrapHighlightInDom(dom.Node root, String needle, ReaderHighlight hl) {
   var prevSpace = true;
 
   for (var n = 0; n < textNodes.length; n++) {
+    if (spaceBefore[n] && !prevSpace) {
+      prevSpace = true;
+      buffer.write(' ');
+      nodeForChar.add(-1);
+      offsetForChar.add(-1);
+    }
     final data = textNodes[n].data;
     for (var i = 0; i < data.length; i++) {
       final ch = data[i];
@@ -2603,7 +2657,7 @@ Future<_EpubContents> _parseEpub(Uint8List bytes) async {
     for (final node in body.querySelectorAll('[style]')) {
       node.attributes.remove('style');
     }
-    final plainText = _normalizeWhitespace(body.text);
+    final plainText = _extractPlainText(body);
     final length = math.max(plainText.length, 1);
     sectionStarts.add(totalLength);
     totalLength += length;
