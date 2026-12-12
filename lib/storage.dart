@@ -93,6 +93,19 @@ class LocalBook {
 class OfflineLibrary {
   const OfflineLibrary();
 
+  File _metadata(Directory folder) =>
+      File(paths.join(folder.path, '.olson-meta'));
+
+  Future<Map<String, dynamic>?> _readMetadata(Directory folder) async {
+    final current = _metadata(folder);
+    final file = await current.exists()
+        ? current
+        : File(paths.join(folder.path, 'book.json'));
+    if (!await file.exists()) return null;
+    final data = jsonDecode(await file.readAsString());
+    return data is Map<String, dynamic> ? data : null;
+  }
+
   Future<Directory> _root() async => Directory(
     paths.join((await getApplicationSupportDirectory()).path, 'books'),
   ).create(recursive: true);
@@ -109,13 +122,11 @@ class OfflineLibrary {
   Future<LocalBook?> _findFile(LocalBook book) async {
     if (await book.file.exists()) return book;
     try {
-      final metadata = File(paths.join(book.folder.path, 'book.json'));
-      if (!await metadata.exists()) return null;
-      final data = jsonDecode(await metadata.readAsString());
-      if (data is! Map || data['title'] is! String) return null;
+      final data = await _readMetadata(book.folder);
+      if (data?['title'] is! String) return null;
       final legacyFilename = LocalBook(
         book.folder,
-        data['title'] as String,
+        data!['title'] as String,
         book.authors,
         book.format,
         book.mime,
@@ -173,7 +184,7 @@ class OfflineLibrary {
     final partial = File('${book.file.path}.partial');
     try {
       await client.download(format, partial);
-      await File(paths.join(book.folder.path, 'book.json')).writeAsString(
+      await _metadata(book.folder).writeAsString(
         jsonEncode({
           'title': book.title,
           'authors': book.authors,
@@ -194,10 +205,8 @@ class OfflineLibrary {
     await for (final folder in (await _root()).list(followLinks: false)) {
       if (folder is! Directory) continue;
       try {
-        final metadata = File(paths.join(folder.path, 'book.json'));
-        if (!await metadata.exists()) continue;
-        final data =
-            jsonDecode(await metadata.readAsString()) as Map<String, dynamic>;
+        final data = await _readMetadata(folder);
+        if (data == null) continue;
         final book = LocalBook(
           folder,
           data['title'] as String,
