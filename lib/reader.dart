@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_html/flutter_html.dart';
 import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart' as html;
+import 'package:path/path.dart' as paths;
 import 'package:pdfrx/pdfrx.dart';
 
 import 'storage.dart';
@@ -474,13 +475,18 @@ String? _assetPath(String base, String? link) {
     return null;
   }
   final resolved = Uri(path: '/$base').resolveUri(url).path;
-  return Uri.decodeComponent(resolved.substring(1));
+  return _epubPath(resolved.substring(1));
 }
 
+String _epubPath(String href) =>
+    paths.posix.normalize(Uri.decodeComponent(href).replaceAll(r'\', '/'));
+
 Future<_EpubContents> _parseEpub(Uint8List bytes) async {
-  final book = await EpubReader.readBook(bytes);
-  final content = book.content;
-  final files = content?.html ?? {};
+  final book = await EpubReader.openBook(bytes);
+  final content = book.content!;
+  final files = {
+    for (final entry in content.html.entries) _epubPath(entry.key): entry.value,
+  };
   final package = book.schema?.package;
   final hrefs = {
     for (final item in package?.manifest?.items ?? <EpubManifestItem>[])
@@ -488,14 +494,14 @@ Future<_EpubContents> _parseEpub(Uint8List bytes) async {
   };
   final paths = <String>{
     for (final item in package?.spine?.items ?? <EpubSpineItemRef>[])
-      ?hrefs[item.idRef],
+      if (hrefs[item.idRef] case final href?) _epubPath(href),
   };
   if (paths.isEmpty) paths.addAll(files.keys);
   final sections = <_Section>[];
   for (final path in paths) {
     final file = files[path];
     if (file == null) continue;
-    final doc = html.parse(file.content);
+    final doc = html.parse(await file.readContentAsText());
     final body = doc.body;
     if (body == null) continue;
     for (final svg in body.querySelectorAll('svg')) {
@@ -525,24 +531,28 @@ Future<_EpubContents> _parseEpub(Uint8List bytes) async {
     throw const FormatException('EPUB without readable sections.');
   }
   final headings = <_Heading>[];
-  void addHeadings(List<EpubChapter> items, int depth) {
+  void addHeadings(List<EpubNavigationPoint> items, int depth) {
     for (final item in items) {
-      final section = sections.indexWhere(
-        (entry) => entry.path == item.contentFileName,
-      );
-      if (section >= 0) {
-        headings.add((
-          title: item.title ?? 'Section ${section + 1}',
-          section: section,
-          depth: depth,
-          anchor: item.anchor,
-        ));
+      if (item.content?.source case final source?) {
+        final parts = source.split('#');
+        final path = _epubPath(parts.first);
+        final section = sections.indexWhere((entry) => entry.path == path);
+        if (section >= 0) {
+          headings.add((
+            title:
+                item.navigationLabels.firstOrNull?.text ??
+                'Section ${section + 1}',
+            section: section,
+            depth: depth,
+            anchor: parts.length > 1 ? Uri.decodeComponent(parts.last) : null,
+          ));
+        }
       }
-      addHeadings(item.subChapters, depth + 1);
+      addHeadings(item.childNavigationPoints, depth + 1);
     }
   }
 
-  addHeadings(book.chapters, 0);
+  addHeadings(book.schema?.navigation?.navMap?.points ?? [], 0);
   if (headings.isEmpty) {
     for (var i = 0; i < sections.length; i++) {
       headings.add((
@@ -557,11 +567,8 @@ Future<_EpubContents> _parseEpub(Uint8List bytes) async {
     sections: sections,
     headings: headings,
     images: {
-      for (final file
-          in (content?.images.entries ??
-              const <MapEntry<String, EpubByteContentFile>>[]))
-        if (file.value.content case final bytes?)
-          file.key: Uint8List.fromList(bytes),
+      for (final file in content.images.entries)
+        file.key: Uint8List.fromList(await file.value.readContentAsBytes()),
     },
   );
 }

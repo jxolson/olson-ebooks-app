@@ -1,0 +1,75 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:archive/archive.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:olson_ebooks/reader.dart';
+import 'package:olson_ebooks/storage.dart';
+
+void main() {
+  testWidgets('opens an EPUB with escaped manifest and TOC chapter paths', (
+    tester,
+  ) async {
+    await openBook(tester, chapter: 'text/Chapter%201.xhtml');
+    expect(find.text('Opening paragraph'), findsOneWidget);
+    await tester.tap(find.byTooltip('Table of contents'));
+    await tester.pumpAndSettle();
+    expect(find.text('Named heading'), findsOneWidget);
+  });
+}
+
+Future<void> openBook(
+  WidgetTester tester, {
+  String chapter = 'text/chapter.xhtml',
+  String? body,
+  Map<String, List<int>> extras = const {},
+  String manifest = '',
+  Map<String, Object>? progress,
+}) async {
+  final folder = Directory.systemTemp.createTempSync('olson-reader-test-');
+  addTearDown(() => folder.deleteSync(recursive: true));
+  final book = LocalBook(folder, 'Test', '', 'EPUB', 'application/epub+zip');
+  final archive = Archive();
+  void add(String name, List<int> bytes) =>
+      archive.addFile(ArchiveFile(name, bytes.length, bytes));
+  final html = body ?? '<p>Opening paragraph</p><h2 id="heading">Target</h2>';
+  final files = {
+    'mimetype': 'application/epub+zip',
+    'META-INF/container.xml':
+        '''<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0">
+      <rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>''',
+    'book.opf':
+        '''<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="id">
+      <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Test</dc:title><dc:identifier id="id">test</dc:identifier></metadata>
+      <manifest><item id="chapter" href="$chapter" media-type="application/xhtml+xml"/>
+      <item id="toc" href="toc.ncx" media-type="application/x-dtbncx+xml"/>$manifest</manifest>
+      <spine toc="toc"><itemref idref="chapter"/></spine></package>''',
+    'toc.ncx':
+        '''<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1"><head/>
+      <docTitle><text>Test</text></docTitle><navMap><navPoint id="one" playOrder="1">
+      <navLabel><text>Named heading</text></navLabel><content src="$chapter#heading"/>
+      </navPoint></navMap></ncx>''',
+    Uri.decodeComponent(chapter):
+        '<html xmlns="http://www.w3.org/1999/xhtml"><body>$html</body></html>',
+  };
+  for (final entry in files.entries) {
+    add(entry.key, utf8.encode(entry.value));
+  }
+  extras.forEach(add);
+  book.file.writeAsBytesSync(ZipEncoder().encode(archive));
+  if (progress != null)
+    await tester.runAsync(() => book.writeProgress(progress));
+  await tester.pumpWidget(MaterialApp(home: BookReader(book: book)));
+  for (
+    var i = 0;
+    i < 100 && find.byType(CircularProgressIndicator).evaluate().isNotEmpty;
+    i++
+  ) {
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 10)),
+    );
+    await tester.pump();
+  }
+  await tester.pumpAndSettle();
+}
