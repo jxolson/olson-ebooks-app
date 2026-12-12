@@ -198,6 +198,67 @@ void main() {
       expect(client.downloads, 1);
     },
   );
+
+  test(
+    'persists reader bookmarks and highlights and ignores corrupt JSON',
+    () async {
+      final folder = Directory.systemTemp.createTempSync('olson-ann-test-');
+      addTearDown(() => folder.deleteSync(recursive: true));
+      final book = LocalBook(
+        folder,
+        'Pride and Prejudice',
+        'Jane Austen',
+        'EPUB',
+        'application/epub+zip',
+      );
+      expect((await book.readAnnotations()).bookmarks, isEmpty);
+      expect((await book.readAnnotations()).highlights, isEmpty);
+
+      final now = DateTime.utc(2026, 6, 15, 12, 30);
+      await book.writeAnnotations(
+        ReaderAnnotations(
+          bookmarks: [
+            ReaderBookmark(
+              id: 'bm-1',
+              section: 2,
+              fraction: 0.42,
+              chapterTitle: 'Chapter III',
+              excerpt: 'It is a truth universally acknowledged…',
+              createdAt: now,
+            ),
+          ],
+          highlights: [
+            ReaderHighlight(
+              id: 'h-1',
+              section: 2,
+              text: 'universally acknowledged',
+              occurrence: 1,
+              color: 'green',
+              note: 'Opening irony',
+              chapterTitle: 'Chapter III',
+              fraction: 0.1,
+              createdAt: now,
+              updatedAt: now,
+            ),
+          ],
+        ),
+      );
+
+      final loaded = await book.readAnnotations();
+      expect(loaded.bookmarks, hasLength(1));
+      expect(loaded.bookmarks.single.chapterTitle, 'Chapter III');
+      expect(loaded.bookmarks.single.fraction, closeTo(0.42, 0.001));
+      expect(loaded.highlights, hasLength(1));
+      expect(loaded.highlights.single.color, 'green');
+      expect(loaded.highlights.single.note, 'Opening irony');
+      expect(loaded.highlights.single.occurrence, 1);
+
+      await File('${folder.path}/annotations.json').writeAsString('{broken');
+      final fallback = await book.readAnnotations();
+      expect(fallback.bookmarks, isEmpty);
+      expect(fallback.highlights, isEmpty);
+    },
+  );
 }
 
 class _Client extends CalibreClient {

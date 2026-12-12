@@ -100,11 +100,13 @@ class LocalBook {
   }
 
   File get _progress => File(paths.join(folder.path, 'progress.json'));
+  File get _annotations => File(paths.join(folder.path, 'annotations.json'));
 
   Future<Map<String, dynamic>> readProgress() async {
     if (!await _progress.exists()) return {};
     try {
-      return jsonDecode(await _progress.readAsString()) as Map<String, dynamic>;
+      final decoded = jsonDecode(await _progress.readAsString());
+      return decoded is Map<String, dynamic> ? decoded : {};
     } on FormatException {
       return {};
     }
@@ -114,6 +116,174 @@ class LocalBook {
     final temp = File('${_progress.path}.tmp');
     await temp.writeAsString(jsonEncode(value), flush: true);
     await temp.rename(_progress.path);
+  }
+
+  Future<ReaderAnnotations> readAnnotations() async {
+    if (!await _annotations.exists()) return const ReaderAnnotations();
+    try {
+      final decoded = jsonDecode(await _annotations.readAsString());
+      return decoded is Map<String, dynamic>
+          ? ReaderAnnotations.fromJson(decoded)
+          : const ReaderAnnotations();
+    } on FormatException {
+      return const ReaderAnnotations();
+    } on TypeError {
+      return const ReaderAnnotations();
+    }
+  }
+
+  Future<void> writeAnnotations(ReaderAnnotations value) async {
+    final temp = File('${_annotations.path}.tmp');
+    await temp.writeAsString(jsonEncode(value.toJson()), flush: true);
+    await temp.rename(_annotations.path);
+  }
+}
+
+class ReaderBookmark {
+  const ReaderBookmark({
+    required this.id,
+    required this.section,
+    required this.fraction,
+    required this.chapterTitle,
+    required this.excerpt,
+    required this.createdAt,
+  });
+
+  final String id;
+  final int section;
+  final double fraction;
+  final String chapterTitle;
+  final String excerpt;
+  final DateTime createdAt;
+
+  Map<String, Object> toJson() => {
+    'id': id,
+    'section': section,
+    'fraction': fraction,
+    'chapterTitle': chapterTitle,
+    'excerpt': excerpt,
+    'createdAt': createdAt.toUtc().toIso8601String(),
+  };
+
+  factory ReaderBookmark.fromJson(Map<String, dynamic> json) => ReaderBookmark(
+    id: json['id'] as String,
+    section: (json['section'] as num?)?.toInt() ?? 0,
+    fraction: ((json['fraction'] as num?)?.toDouble() ?? 0).clamp(0, 1),
+    chapterTitle: (json['chapterTitle'] as String?) ?? '',
+    excerpt: (json['excerpt'] as String?) ?? '',
+    createdAt:
+        DateTime.tryParse((json['createdAt'] as String?) ?? '')?.toLocal() ??
+        DateTime.fromMillisecondsSinceEpoch(0),
+  );
+}
+
+class ReaderHighlight {
+  const ReaderHighlight({
+    required this.id,
+    required this.section,
+    required this.text,
+    this.occurrence = 0,
+    this.color = 'yellow',
+    this.note = '',
+    this.chapterTitle = '',
+    this.fraction = 0,
+    required this.createdAt,
+    required this.updatedAt,
+  });
+
+  final String id;
+  final int section;
+  final String text;
+  final int occurrence;
+  final String color;
+  final String note;
+  final String chapterTitle;
+  final double fraction;
+  final DateTime createdAt;
+  final DateTime updatedAt;
+
+  ReaderHighlight copyWith({
+    String? color,
+    String? note,
+    DateTime? updatedAt,
+  }) => ReaderHighlight(
+    id: id,
+    section: section,
+    text: text,
+    occurrence: occurrence,
+    color: color ?? this.color,
+    note: note ?? this.note,
+    chapterTitle: chapterTitle,
+    fraction: fraction,
+    createdAt: createdAt,
+    updatedAt: updatedAt ?? this.updatedAt,
+  );
+
+  Map<String, Object> toJson() => {
+    'id': id,
+    'section': section,
+    'text': text,
+    'occurrence': occurrence,
+    'color': color,
+    'note': note,
+    'chapterTitle': chapterTitle,
+    'fraction': fraction,
+    'createdAt': createdAt.toUtc().toIso8601String(),
+    'updatedAt': updatedAt.toUtc().toIso8601String(),
+  };
+
+  factory ReaderHighlight.fromJson(Map<String, dynamic> json) {
+    final created =
+        DateTime.tryParse((json['createdAt'] as String?) ?? '')?.toLocal() ??
+        DateTime.fromMillisecondsSinceEpoch(0);
+    return ReaderHighlight(
+      id: json['id'] as String,
+      section: (json['section'] as num?)?.toInt() ?? 0,
+      text: (json['text'] as String?) ?? '',
+      occurrence: (json['occurrence'] as num?)?.toInt() ?? 0,
+      color: (json['color'] as String?) ?? 'yellow',
+      note: (json['note'] as String?) ?? '',
+      chapterTitle: (json['chapterTitle'] as String?) ?? '',
+      fraction: ((json['fraction'] as num?)?.toDouble() ?? 0).clamp(0, 1),
+      createdAt: created,
+      updatedAt:
+          DateTime.tryParse((json['updatedAt'] as String?) ?? '')?.toLocal() ??
+          created,
+    );
+  }
+}
+
+class ReaderAnnotations {
+  const ReaderAnnotations({
+    this.bookmarks = const [],
+    this.highlights = const [],
+  });
+
+  final List<ReaderBookmark> bookmarks;
+  final List<ReaderHighlight> highlights;
+
+  Map<String, Object> toJson() => {
+    'bookmarks': [for (final item in bookmarks) item.toJson()],
+    'highlights': [for (final item in highlights) item.toJson()],
+  };
+
+  factory ReaderAnnotations.fromJson(Map<String, dynamic> json) {
+    final rawBookmarks = json['bookmarks'];
+    final rawHighlights = json['highlights'];
+    return ReaderAnnotations(
+      bookmarks: [
+        if (rawBookmarks is List)
+          for (final item in rawBookmarks)
+            if (item is Map<String, dynamic> && item['id'] is String)
+              ReaderBookmark.fromJson(item),
+      ],
+      highlights: [
+        if (rawHighlights is List)
+          for (final item in rawHighlights)
+            if (item is Map<String, dynamic> && item['id'] is String)
+              ReaderHighlight.fromJson(item),
+      ],
+    );
   }
 }
 
