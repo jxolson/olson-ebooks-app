@@ -44,14 +44,16 @@ class LocalBook {
     this.title,
     this.authors,
     this.format,
-    this.mime,
-  );
+    this.mime, {
+    this.storedFilename,
+  });
 
   final Directory folder;
   final String title;
   final String authors;
   final String format;
   final String mime;
+  final String? storedFilename;
 
   String get filename {
     var name = title.replaceAll(RegExp(r'[<>:"/\\|?*\x00-\x1f]'), '_').trim();
@@ -67,7 +69,9 @@ class LocalBook {
     return '$name.${format.toLowerCase()}';
   }
 
-  File get file => File(paths.join(folder.path, filename));
+  File get file => File(
+    paths.join(folder.path, storedFilename ?? 'book.${format.toLowerCase()}'),
+  );
   File get _progress => File(paths.join(folder.path, 'progress.json'));
 
   Future<Map<String, dynamic>> readProgress() async {
@@ -99,7 +103,35 @@ class OfflineLibrary {
     BookFormat format,
   ) async {
     final book = await _book(client, entry, format);
-    return await book.file.exists() ? book : null;
+    return _findFile(book);
+  }
+
+  Future<LocalBook?> _findFile(LocalBook book) async {
+    if (await book.file.exists()) return book;
+    try {
+      final metadata = File(paths.join(book.folder.path, 'book.json'));
+      if (!await metadata.exists()) return null;
+      final data = jsonDecode(await metadata.readAsString());
+      if (data is! Map || data['title'] is! String) return null;
+      final legacyFilename = LocalBook(
+        book.folder,
+        data['title'] as String,
+        book.authors,
+        book.format,
+        book.mime,
+      ).filename;
+      final legacy = LocalBook(
+        book.folder,
+        book.title,
+        book.authors,
+        book.format,
+        book.mime,
+        storedFilename: legacyFilename,
+      );
+      return await legacy.file.exists() ? legacy : null;
+    } on FormatException {
+      return null;
+    }
   }
 
   Future<LocalBook> _book(
@@ -136,7 +168,7 @@ class OfflineLibrary {
     BookFormat format,
   ) async {
     final book = await _book(client, entry, format);
-    if (await book.file.exists()) return book;
+    if (await _findFile(book) case final existing?) return existing;
     await book.folder.create(recursive: true);
     final partial = File('${book.file.path}.partial');
     try {
@@ -173,7 +205,7 @@ class OfflineLibrary {
           _extension(data['format'] as String),
           data['mime'] as String,
         );
-        if (await book.file.exists()) books.add(book);
+        if (await _findFile(book) case final existing?) books.add(existing);
       } on FormatException {
         continue;
       } on TypeError {

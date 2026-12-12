@@ -1103,6 +1103,7 @@ Future<void> _fileAction(
               mimeType: book.mime.isEmpty ? null : book.mime,
             ),
           ],
+          fileNameOverrides: [book.filename],
           sharePositionOrigin: origin,
         ),
       );
