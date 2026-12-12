@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:html/dom.dart' as html_dom;
 import 'package:html/parser.dart' as html;
 
 import 'opds.dart';
@@ -40,6 +41,28 @@ class CalibreException implements Exception {
   String toString() => message;
 }
 
+class SendOption {
+  const SendOption(this.format, this.convert, this.label, this.actionPath);
+
+  final String format;
+  final int convert;
+  final String label;
+  final String actionPath;
+
+  bool matches(BookFormat source) =>
+      format == source.name ||
+      (format == 'EPUB' &&
+          ((convert == 1 && source.name == 'MOBI') ||
+              (convert == 2 && source.name == 'AZW3')));
+}
+
+typedef _ReaderSession = ({
+  int id,
+  Map<String, Cookie> cookies,
+  String csrf,
+  List<SendOption> options,
+});
+
 class CalibreClient {
   CalibreClient(this.settings)
     : _http = HttpClient()..connectionTimeout = const Duration(seconds: 12);
@@ -47,6 +70,7 @@ class CalibreClient {
   final ServerSettings settings;
   final HttpClient _http;
   static const _timeout = Duration(seconds: 25);
+  _ReaderSession? _discoveredSend;
 
   Uri get catalog => settings.base.resolve('opds');
 
@@ -56,6 +80,12 @@ class CalibreClient {
 
   void close() => _http.close(force: true);
 
+  bool _sameOrigin(Uri uri) =>
+      uri.scheme == settings.base.scheme &&
+      uri.host == settings.base.host &&
+      uri.port == settings.base.port &&
+      !uri.authority.contains('@');
+
   Future<HttpClientResponse> _request(
     Uri uri, {
     bool basic = false,
@@ -63,10 +93,7 @@ class CalibreClient {
     Map<String, String>? form,
     String? csrf,
   }) async {
-    if (uri.scheme != settings.base.scheme ||
-        uri.host != settings.base.host ||
-        uri.port != settings.base.port ||
-        uri.authority.contains('@')) {
+    if (!_sameOrigin(uri)) {
       throw const CalibreException(
         'The server supplied a link to a different origin.',
       );
@@ -179,20 +206,62 @@ class CalibreClient {
     }
   }
 
-  Future<String> sendToReader(BookFormat format) async {
+  int? _bookId(BookFormat format) {
+    if (!_sameOrigin(format.url)) return null;
     final segments = format.url.pathSegments;
     final opds = segments.lastIndexOf('opds');
-    final id =
-        opds >= 0 &&
-            segments.length > opds + 3 &&
-            segments[opds + 1] == 'download'
-        ? int.tryParse(segments[opds + 2])
-        : null;
-    if (id == null || !format.sendable) {
+    if (opds < 0 ||
+        segments.length <= opds + 3 ||
+        segments[opds + 1] != 'download' ||
+        !RegExp(r'^\d+$').hasMatch(segments[opds + 2])) {
+      return null;
+    }
+    return int.tryParse(segments[opds + 2]);
+  }
+
+  Future<List<SendOption>> sendOptions(BookFormat format) async {
+    _discoveredSend = null;
+    final id = _bookId(format);
+    if (id == null) return const [];
+    final session = await _readerSession(id);
+    _discoveredSend = session;
+    return session.options;
+  }
+
+  Future<String> sendToReader(BookFormat format, {int convert = 0}) async {
+    final id = _bookId(format);
+    if (id == null || convert < 0) {
       throw const CalibreException(
         'Calibre-Web cannot send this format directly. Download and share it instead.',
       );
     }
+    final cached = _discoveredSend;
+    _discoveredSend = null;
+    final session = cached?.id == id ? cached! : await _readerSession(id);
+    final option = session.options
+        .where((option) => option.convert == convert && option.matches(format))
+        .firstOrNull;
+    final Uri target;
+    if (option != null) {
+      target = settings.base.resolve(option.actionPath);
+    } else if (convert == 0 && format.sendable) {
+      target = settings.base.resolve('send/$id/${format.name.toLowerCase()}/0');
+    } else {
+      throw const CalibreException(
+        'Calibre-Web does not offer this send option. Choose another format or download a copy.',
+      );
+    }
+    final sent = await _request(
+      target,
+      cookies: session.cookies,
+      form: {'csrf_token': session.csrf},
+      csrf: session.csrf,
+    );
+    await _requireOk(sent);
+    return _sendConfirmation(await _text(sent));
+  }
+
+  Future<_ReaderSession> _readerSession(int id) async {
     final cookies = <String, Cookie>{};
     final (_, login) = await _get(
       settings.base.resolve('login'),
@@ -224,20 +293,58 @@ class CalibreClient {
         'Calibre-Web did not accept the web sign-in.',
       );
     }
-    final (_, page) = await _get(
+    final (pageUrl, page) = await _get(
       settings.base.resolve('book/$id'),
       cookies: cookies,
     );
     await _requireOk(page);
-    final sessionToken = _findCsrf(await _text(page)) ?? token;
-    final sent = await _request(
-      settings.base.resolve('send/$id/${format.name.toLowerCase()}/0'),
+    final body = await _text(page);
+    if (pageUrl.path.endsWith('/login')) {
+      throw const CalibreException(
+        'Calibre-Web did not accept the web sign-in.',
+      );
+    }
+    final bookPage = html.parse(body);
+    final prefix = settings.base.resolve('send/$id/').path;
+    final suffix = RegExp(r'^([a-zA-Z0-9]{1,12})/(\d+)/?$');
+    final options = <SendOption>[];
+    final paths = <String>{};
+    for (final control in bookPage.querySelectorAll(
+      '.sendbtn-form[data-href]',
+    )) {
+      final href = Uri.tryParse(control.attributes['data-href']!.trim());
+      if (href == null || href.path.isEmpty) continue;
+      final action = pageUrl.resolveUri(href);
+      if (!_sameOrigin(action) ||
+          action.hasQuery ||
+          action.hasFragment ||
+          !action.path.startsWith(prefix)) {
+        continue;
+      }
+      final match = suffix.firstMatch(action.path.substring(prefix.length));
+      if (match == null) continue;
+      final convert = int.tryParse(match[2]!);
+      if (convert == null || !paths.add(action.path)) continue;
+      final format = match[1]!.toUpperCase();
+      final label = control.text.trim().replaceAll(RegExp(r'\s+'), ' ');
+      options.add(
+        SendOption(
+          format,
+          convert,
+          label.isEmpty ? 'Send $format' : label,
+          action.path,
+        ),
+      );
+    }
+    return (
+      id: id,
       cookies: cookies,
-      form: {'csrf_token': sessionToken},
-      csrf: sessionToken,
+      csrf: _findCsrf(bookPage) ?? token,
+      options: List<SendOption>.unmodifiable(options),
     );
-    await _requireOk(sent);
-    final raw = await _text(sent);
+  }
+
+  String _sendConfirmation(String raw) {
     final Object? payload;
     try {
       payload = jsonDecode(raw);
@@ -267,7 +374,7 @@ class CalibreClient {
   }
 
   String _csrf(String body) {
-    final token = _findCsrf(body);
+    final token = _findCsrf(html.parse(body));
     if (token == null) {
       throw const CalibreException(
         'Calibre-Web did not supply a web session token.',
@@ -276,8 +383,7 @@ class CalibreClient {
     return token;
   }
 
-  String? _findCsrf(String body) {
-    final doc = html.parse(body);
+  String? _findCsrf(html_dom.Document doc) {
     final token =
         doc.querySelector('input[name="csrf_token"]')?.attributes['value'] ??
         doc.querySelector('meta[name="csrf-token"]')?.attributes['content'];

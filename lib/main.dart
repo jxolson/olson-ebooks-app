@@ -3,6 +3,8 @@ import 'dart:typed_data';
 
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show PlatformException;
+import 'package:path/path.dart' as paths;
 import 'package:share_plus/share_plus.dart';
 
 import 'calibre.dart';
@@ -16,6 +18,8 @@ const _offline = OfflineLibrary();
 const _settings = SettingsStore();
 const _green = Color(0xff21594a);
 const _paper = Color(0xfff7f6ef);
+const _shareLabel = 'Share / Apple Books…';
+const _exportLabel = 'Export copy…';
 
 class OlsonApp extends StatelessWidget {
   const OlsonApp({super.key});
@@ -220,7 +224,7 @@ class _HomeState extends State<_Home> {
       context,
       MaterialPageRoute(
         builder: (_) =>
-            _Detail(client: _client!, book: entry, cover: _coverFor(entry)),
+            BookDetail(client: _client!, book: entry, cover: _coverFor(entry)),
       ),
     );
     if (mounted) _reloadDownloads();
@@ -695,20 +699,20 @@ class _HomeState extends State<_Home> {
                       await _fileAction(
                         buttonContext,
                         book,
-                        share: action == 'Share / Open in…',
+                        share: action == _shareLabel,
                       );
                     }
                   },
                   itemBuilder: (_) => [
                     if (!Platform.isLinux)
                       const PopupMenuItem(
-                        value: 'Share / Open in…',
-                        child: Text('Share / Open in…'),
+                        value: _shareLabel,
+                        child: Text(_shareLabel),
                       ),
                     if (!Platform.isIOS)
                       const PopupMenuItem(
-                        value: 'Save as…',
-                        child: Text('Save as…'),
+                        value: _exportLabel,
+                        child: Text(_exportLabel),
                       ),
                     const PopupMenuItem(
                       value: 'Remove',
@@ -872,18 +876,28 @@ class _SetupState extends State<_Setup> {
   );
 }
 
-class _Detail extends StatefulWidget {
-  const _Detail({required this.client, required this.book, this.cover});
+class BookDetail extends StatefulWidget {
+  const BookDetail({
+    super.key,
+    required this.client,
+    required this.book,
+    this.cover,
+  });
   final CalibreClient client;
   final CatalogEntry book;
   final Future<Uint8List>? cover;
   @override
-  State<_Detail> createState() => _DetailState();
+  State<BookDetail> createState() => _DetailState();
 }
 
-class _DetailState extends State<_Detail> {
+class _DetailState extends State<BookDetail> {
   final _saved = <String, LocalBook>{};
-  String? _busy;
+  late BookFormat? _selected =
+      widget.book.formats
+          .where((format) => format.name == 'EPUB')
+          .firstOrNull ??
+      widget.book.formats.firstOrNull;
+  bool _busy = false;
 
   @override
   void initState() {
@@ -908,12 +922,16 @@ class _DetailState extends State<_Detail> {
     BookFormat format,
     String action,
   ) async {
-    if (_busy != null) return;
-    setState(() => _busy = format.name);
+    if (_busy) return;
+    setState(() => _busy = true);
     try {
       if (action == 'send') {
         final message = await widget.client.sendToReader(format);
         if (mounted) _notice(context, message);
+        return;
+      }
+      if (action == 'convert') {
+        await _convertAndSend(format);
         return;
       }
       final book =
@@ -932,8 +950,41 @@ class _DetailState extends State<_Detail> {
     } catch (error) {
       if (mounted) _notice(context, _problem(error));
     } finally {
-      if (mounted) setState(() => _busy = null);
+      if (mounted) setState(() => _busy = false);
     }
+  }
+
+  Future<void> _convertAndSend(BookFormat format) async {
+    final options = (await widget.client.sendOptions(
+      format,
+    )).where((option) => option.convert > 0 && option.matches(format)).toList();
+    if (!mounted) return;
+    if (options.isEmpty) {
+      _notice(
+        context,
+        'Calibre-Web does not offer conversion for ${format.name}. Choose another format or download a copy.',
+      );
+      return;
+    }
+    final selected = await showDialog<SendOption>(
+      context: context,
+      builder: (context) => SimpleDialog(
+        title: const Text('Convert and send to Kindle / e-reader'),
+        children: [
+          for (final option in options)
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(context, option),
+              child: Text(option.label),
+            ),
+        ],
+      ),
+    );
+    if (selected == null || !mounted) return;
+    final message = await widget.client.sendToReader(
+      format,
+      convert: selected.convert,
+    );
+    if (mounted) _notice(context, message);
   }
 
   @override
@@ -1001,7 +1052,31 @@ class _DetailState extends State<_Detail> {
                 style: Theme.of(context).textTheme.titleLarge,
               ),
               const SizedBox(height: 10),
-              for (final format in widget.book.formats) _formatCard(format),
+              if (_selected case final format?) ...[
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 4,
+                  children: [
+                    for (final choice in widget.book.formats)
+                      ChoiceChip(
+                        label: Text(choice.name),
+                        selected: choice == format,
+                        avatar: _saved.containsKey(choice.name)
+                            ? const Icon(
+                                Icons.download_done,
+                                semanticLabel: 'Saved offline',
+                              )
+                            : null,
+                        onSelected: _busy
+                            ? null
+                            : (_) => setState(() => _selected = choice),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                _formatCard(format),
+              ] else
+                const Text('No ebook formats are available.'),
             ],
           ),
         ),
@@ -1021,7 +1096,7 @@ class _DetailState extends State<_Detail> {
                 : format.name,
             style: const TextStyle(fontWeight: FontWeight.w700),
           ),
-          if (_busy == format.name)
+          if (_busy)
             const Padding(
               padding: EdgeInsets.symmetric(vertical: 10),
               child: LinearProgressIndicator(),
@@ -1032,7 +1107,7 @@ class _DetailState extends State<_Detail> {
             children: [
               if (format.readable)
                 FilledButton.icon(
-                  onPressed: _busy == null
+                  onPressed: !_busy
                       ? () => _act(context, format, 'read')
                       : null,
                   icon: const Icon(Icons.auto_stories_outlined),
@@ -1040,7 +1115,7 @@ class _DetailState extends State<_Detail> {
                 ),
               if (!_saved.containsKey(format.name))
                 OutlinedButton.icon(
-                  onPressed: _busy == null
+                  onPressed: !_busy
                       ? () => _act(context, format, 'download')
                       : null,
                   icon: const Icon(Icons.download),
@@ -1048,30 +1123,47 @@ class _DetailState extends State<_Detail> {
                 ),
               if (format.sendable)
                 OutlinedButton.icon(
-                  onPressed: _busy == null
+                  onPressed: !_busy
                       ? () => _act(context, format, 'send')
                       : null,
                   icon: const Icon(Icons.send_outlined),
                   label: const Text('Send to Kindle / e-reader'),
                 ),
+              if (!format.sendable && ['MOBI', 'AZW3'].contains(format.name))
+                OutlinedButton.icon(
+                  onPressed: !_busy
+                      ? () => _act(context, format, 'convert')
+                      : null,
+                  icon: const Icon(Icons.send_outlined),
+                  label: const Text('Check Kindle conversion…'),
+                ),
               if (!Platform.isLinux)
                 Builder(
-                  builder: (context) => OutlinedButton(
-                    onPressed: _busy == null
+                  builder: (context) => OutlinedButton.icon(
+                    onPressed: !_busy
                         ? () => _act(context, format, 'share')
                         : null,
-                    child: const Text('Share / Open in…'),
+                    icon: const Icon(Icons.ios_share),
+                    label: const Text(_shareLabel),
                   ),
                 ),
               if (!Platform.isIOS)
-                OutlinedButton(
-                  onPressed: _busy == null
+                OutlinedButton.icon(
+                  onPressed: !_busy
                       ? () => _act(context, format, 'save')
                       : null,
-                  child: const Text('Save as…'),
+                  icon: const Icon(Icons.save_alt),
+                  label: const Text(_exportLabel),
                 ),
             ],
           ),
+          if (format.sendable || ['MOBI', 'AZW3'].contains(format.name)) ...[
+            const SizedBox(height: 8),
+            Text(
+              'Calibre-Web queues delivery to your configured e-reader email. Queueing does not confirm delivery.',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ],
         ],
       ),
     ),
@@ -1095,15 +1187,13 @@ Future<void> _fileAction(
       final origin = box != null && box.hasSize && !box.size.isEmpty
           ? box.localToGlobal(Offset.zero) & box.size
           : const Rect.fromLTWH(1, 1, 1, 1);
+      final copy = await book.prepareShareCopy();
+      if (!context.mounted) return;
       final result = await SharePlus.instance.share(
         ShareParams(
           files: [
-            XFile(
-              book.file.path,
-              mimeType: book.mime.isEmpty ? null : book.mime,
-            ),
+            XFile(copy.path, mimeType: book.mime.isEmpty ? null : book.mime),
           ],
-          fileNameOverrides: [book.filename],
           sharePositionOrigin: origin,
         ),
       );
@@ -1114,10 +1204,28 @@ Future<void> _fileAction(
       final target = await getSaveLocation(suggestedName: book.filename);
       if (target == null || target.path == book.file.path) return;
       await book.file.copy(target.path);
-      if (context.mounted) _notice(context, 'Book saved');
+      if (context.mounted) {
+        _notice(context, 'Saved "${paths.basename(target.path)}"');
+      }
     }
-  } catch (error) {
-    if (context.mounted) _notice(context, _problem(error));
+  } on FileSystemException {
+    if (context.mounted) {
+      _notice(
+        context,
+        share
+            ? 'Could not prepare the book for sharing on this device.'
+            : 'Could not save a copy to that location. Choose another folder and try again.',
+      );
+    }
+  } on PlatformException {
+    if (context.mounted) {
+      _notice(
+        context,
+        share
+            ? 'Could not open the share sheet on this device.'
+            : 'Could not open the save dialog on this device.',
+      );
+    }
   }
 }
 
