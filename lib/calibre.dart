@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -108,12 +109,16 @@ class CalibreException implements Exception {
 }
 
 class CalibreClient {
-  CalibreClient(this.settings) : _http = HttpClient();
+  CalibreClient(
+    this.settings, {
+    Duration requestTimeout = const Duration(seconds: 25),
+  }) : _timeout = requestTimeout,
+       _http = HttpClient()..connectionTimeout = _connectTimeout;
 
   final ServerSettings settings;
   final HttpClient _http;
+  final Duration _timeout;
   static const _connectTimeout = Duration(seconds: 12);
-  static const _timeout = Duration(seconds: 25);
 
   Uri get catalog => settings.base.resolve('opds');
 
@@ -138,9 +143,15 @@ class CalibreClient {
         'The server supplied a link to a different origin.',
       );
     }
-    final request = await _http
-        .openUrl(form == null ? 'GET' : 'POST', uri)
-        .timeout(_connectTimeout);
+    final HttpClientRequest request;
+    try {
+      request = await _http.openUrl(form == null ? 'GET' : 'POST', uri);
+    } on SocketException catch (error) {
+      if (error.message.startsWith('HTTP connection timed out')) {
+        throw TimeoutException(error.message, _connectTimeout);
+      }
+      rethrow;
+    }
     request.followRedirects = false;
     if (basic && settings.username.isNotEmpty) {
       final credentials = base64Encode(
@@ -162,7 +173,13 @@ class CalibreClient {
       request.contentLength = encoded.length;
       request.add(encoded);
     }
-    final response = await request.close().timeout(_timeout);
+    final HttpClientResponse response;
+    try {
+      response = await request.close().timeout(_timeout);
+    } on TimeoutException catch (error, stack) {
+      request.abort(error, stack);
+      rethrow;
+    }
     if (cookies != null) {
       for (final cookie in response.cookies) {
         if (cookie.maxAge != null && cookie.maxAge! <= 0) {

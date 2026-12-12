@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -173,6 +174,39 @@ void main() {
           ),
         ),
       );
+    },
+  );
+
+  test(
+    'response timeout closes the stalled connection and allows retry',
+    () async {
+      final slowServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => slowServer.close(force: true));
+      final disconnected = Completer<void>();
+      Socket? stalled;
+      addTearDown(() => stalled?.destroy());
+      slowServer.listen((request) async {
+        if (request.uri.path == '/opds/slow') {
+          stalled = await request.response.detachSocket(writeHeaders: false);
+          stalled!.listen((_) {}, onDone: disconnected.complete);
+        } else {
+          request.response.write('<feed><title>Recovered</title></feed>');
+          await request.response.close();
+        }
+      });
+      final slowClient = CalibreClient(
+        ServerSettings('http://127.0.0.1:${slowServer.port}', '', ''),
+        requestTimeout: const Duration(milliseconds: 500),
+      );
+      addTearDown(slowClient.close);
+
+      await expectLater(
+        slowClient.feed(slowClient.catalog.resolve('opds/slow')),
+        throwsA(isA<TimeoutException>()),
+      );
+      expect(stalled, isNotNull);
+      await disconnected.future.timeout(const Duration(seconds: 2));
+      expect((await slowClient.feed(slowClient.catalog)).title, 'Recovered');
     },
   );
 
