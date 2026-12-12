@@ -1201,6 +1201,10 @@ Future<void> _fileAction(
         if (result.status == ShareResultStatus.unavailable && context.mounted) {
           _notice(context, 'Sharing is unavailable on this device.');
         }
+      } on UnimplementedError {
+        if (context.mounted) {
+          _notice(context, 'Sharing is unavailable on this device.');
+        }
       } finally {
         try {
           await copy.parent.delete(recursive: true);
