@@ -569,7 +569,9 @@ Future<_EpubContents> _parseEpub(Uint8List bytes) async {
     headings: headings,
     images: {
       for (final file in content.images.entries)
-        file.key: Uint8List.fromList(await file.value.readContentAsBytes()),
+        _epubPath(file.key): Uint8List.fromList(
+          await file.value.readContentAsBytes(),
+        ),
     },
   );
 }

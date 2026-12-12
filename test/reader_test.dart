@@ -8,6 +8,17 @@ import 'package:olson_ebooks/reader.dart';
 import 'package:olson_ebooks/storage.dart';
 
 void main() {
+  testWidgets('resolves escaped image filenames', (tester) async {
+    await openBook(
+      tester,
+      body: '<img src="../images/Title%20Page.png" />',
+      extras: {'images/Title Page.png': imagePng},
+      manifest:
+          '<item id="image" href="images/Title%20Page.png" media-type="image/png"/>',
+    );
+    expect(find.byType(Image), findsOneWidget);
+  });
+
   testWidgets('TOC scrolls to a heading within its section', (tester) async {
     await openBook(
       tester,
@@ -32,6 +43,10 @@ void main() {
     expect(find.text('Named heading'), findsOneWidget);
   });
 }
+
+final imagePng = base64Decode(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWnQAAAAASUVORK5CYII=',
+);
 
 String filler(int count) => List.filled(count, '<p>Paragraph</p>').join();
 
