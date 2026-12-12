@@ -283,9 +283,12 @@ class _BookReaderState extends State<BookReader> {
     final max = _scroll.position.maxScrollExtent;
     final next = max > 0 ? (_scroll.offset / max).clamp(0.0, 1.0) : 0.0;
     final oldPercent = (_overallProgress * 100).round();
+    final wasBookmarked = _currentBookmark != null;
     _fraction = next;
     final newPercent = (_overallProgress * 100).round();
-    if (oldPercent != newPercent && mounted) {
+    final isBookmarked = _currentBookmark != null;
+    if ((oldPercent != newPercent || wasBookmarked != isBookmarked) &&
+        mounted) {
       setState(() {});
     }
     _queueSave();
