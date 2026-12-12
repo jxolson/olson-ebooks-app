@@ -58,12 +58,18 @@ void main() {
       await book.file.writeAsString('ebook data');
 
       final first = await book.prepareShareCopy();
-      final second = await book.prepareShareCopy();
       expect(paths.basename(first.path), 'Pride_ Prejudice_.epub');
-      expect(paths.basename(second.path), book.filename);
-      expect(first.parent.path, isNot(second.parent.path));
       expect(paths.basename(first.parent.parent.path), 'olson-shares');
       expect(await first.readAsString(), 'ebook data');
+
+      final looseFile = File(paths.join(first.parent.parent.path, 'leftover'));
+      await looseFile.writeAsString('old share');
+      final second = await book.prepareShareCopy();
+      expect(paths.basename(second.path), book.filename);
+      expect(first.parent.path, isNot(second.parent.path));
+      expect(await first.parent.exists(), isFalse);
+      expect(await looseFile.exists(), isFalse);
+      expect(await second.readAsString(), 'ebook data');
       expect(await book.file.readAsString(), 'ebook data');
     },
   );

@@ -77,6 +77,9 @@ class LocalBook {
     final root = await Directory(
       paths.join((await getTemporaryDirectory()).path, 'olson-shares'),
     ).create(recursive: true);
+    await for (final previous in root.list(followLinks: false)) {
+      await previous.delete(recursive: true);
+    }
     final share = await root.createTemp();
     try {
       return await file.copy(paths.join(share.path, filename));

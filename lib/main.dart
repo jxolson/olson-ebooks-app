@@ -1188,17 +1188,25 @@ Future<void> _fileAction(
           ? box.localToGlobal(Offset.zero) & box.size
           : const Rect.fromLTWH(1, 1, 1, 1);
       final copy = await book.prepareShareCopy();
-      if (!context.mounted) return;
-      final result = await SharePlus.instance.share(
-        ShareParams(
-          files: [
-            XFile(copy.path, mimeType: book.mime.isEmpty ? null : book.mime),
-          ],
-          sharePositionOrigin: origin,
-        ),
-      );
-      if (result.status == ShareResultStatus.unavailable && context.mounted) {
-        _notice(context, 'Sharing is unavailable on this device.');
+      try {
+        if (!context.mounted) return;
+        final result = await SharePlus.instance.share(
+          ShareParams(
+            files: [
+              XFile(copy.path, mimeType: book.mime.isEmpty ? null : book.mime),
+            ],
+            sharePositionOrigin: origin,
+          ),
+        );
+        if (result.status == ShareResultStatus.unavailable && context.mounted) {
+          _notice(context, 'Sharing is unavailable on this device.');
+        }
+      } finally {
+        try {
+          await copy.parent.delete(recursive: true);
+        } on FileSystemException catch (_) {
+          // A subsequent share will retry cleanup.
+        }
       }
     } else {
       final target = await getSaveLocation(suggestedName: book.filename);
