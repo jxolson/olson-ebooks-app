@@ -36,7 +36,10 @@ void main() {
       addTearDown(() => tester.binding.setSurfaceSize(null));
       final folder = Directory.systemTemp.createTempSync('olson-pdf-test-');
       addTearDown(() => folder.deleteSync(recursive: true));
-      final book = LocalBook(folder, 'Test', '', 'PDF', 'application/pdf');
+      final atScrollLimit = scenario == 'resize at scroll limit';
+      final book = atScrollLimit
+          ? _ProgressRecordingBook(folder)
+          : LocalBook(folder, 'Test', '', 'PDF', 'application/pdf');
       book.file.writeAsStringSync(_twoPagePdf());
       if (resume) {
         await tester.runAsync(() => book.writeProgress({'page': 2}));
@@ -59,7 +62,6 @@ void main() {
       }
       final controller = tester.widget<PdfViewer>(viewer).controller!;
       expect(controller.isReady, isTrue);
-      final atScrollLimit = scenario == 'resize at scroll limit';
       if (scenario == 'mid-page resize' || atScrollLimit) {
         final firstPage = controller.layout.pageLayouts.first;
         await controller.goToPosition(
@@ -82,16 +84,8 @@ void main() {
         expect(find.text('2 / 2'), findsOneWidget);
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump(const Duration(milliseconds: 100));
-        if (atScrollLimit) {
-          final progress = await tester.runAsync(() async {
-            for (var i = 0; i < 100; i++) {
-              final progress = await book.readProgress();
-              if (progress['page'] == 2) return progress;
-              await Future<void>.delayed(const Duration(milliseconds: 10));
-            }
-            return book.readProgress();
-          });
-          expect(progress, {'page': 2});
+        if (book is _ProgressRecordingBook) {
+          expect(book.savedProgress, {'page': 2});
         }
         return;
       }
@@ -128,6 +122,18 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(milliseconds: 100));
     });
+  }
+}
+
+class _ProgressRecordingBook extends LocalBook {
+  _ProgressRecordingBook(Directory folder)
+    : super(folder, 'Test', '', 'PDF', 'application/pdf');
+
+  Map<String, Object>? savedProgress;
+
+  @override
+  Future<void> writeProgress(Map<String, Object> value) async {
+    savedProgress = value;
   }
 }
 
