@@ -40,6 +40,8 @@ class _BookReaderState extends State<BookReader> {
   var _page = 1;
   var _initialPage = 1;
   var _totalPages = 0;
+  double? _pdfResizeTop;
+  double? _pdfAutoZoom;
   var _font = 20.0;
   var _paper = _Paper.light;
   var _fraction = 0.0;
@@ -56,6 +58,7 @@ class _BookReaderState extends State<BookReader> {
     super.initState();
     _loading = _load();
     _scroll.addListener(_scrolled);
+    if (!_isEpub) _pdf.addListener(_pdfMoved);
   }
 
   Future<void> _load() async {
@@ -118,12 +121,38 @@ class _BookReaderState extends State<BookReader> {
 
   @override
   void dispose() {
+    _pdf.removeListener(_pdfMoved);
     if (_pending?.isActive ?? false) {
       _pending!.cancel();
       _save();
     }
     _scroll.dispose();
     super.dispose();
+  }
+
+  void _pdfMoved() {
+    final resizeTop = _pdfResizeTop;
+    if (resizeTop == null || (_pdf.visibleRect.top - resizeTop).abs() < 0.01) {
+      return;
+    }
+    _pdfResizeTop = null;
+    scheduleMicrotask(() {
+      if (mounted && _pdf.isReady) _pdfPageChanged(_pdf.pageNumber);
+    });
+  }
+
+  void _pdfPageChanged(int? page) {
+    if (!mounted || page == null || page == _page || _pdfResizeTop != null) {
+      return;
+    }
+    setState(() => _page = page);
+    _queueSave();
+  }
+
+  Future<void> _goToPdfPage(int page) async {
+    await _pdf.goToPage(pageNumber: page);
+    _pdfResizeTop = null;
+    _pdfPageChanged(page);
   }
 
   void _jump(int section, [String? anchor]) {
@@ -383,8 +412,29 @@ class _BookReaderState extends State<BookReader> {
           params: PdfViewerParams(
             pageAnchor: PdfPageAnchor.topCenter,
             pageAnchorEnd: PdfPageAnchor.topCenter,
-            onViewerReady: (document, _) async {
+            onViewSizeChanged: (size, previous, controller) {
+              if (previous == null || !controller.isReady) return;
+              final width = controller.layout.documentSize.width;
+              final contentWidth = width * controller.currentZoom;
+              final autoZoom = _pdfAutoZoom;
+              if (autoZoom == null ||
+                  (contentWidth - width * autoZoom).abs() > 1 ||
+                  contentWidth <= size.width + 1 ||
+                  contentWidth > previous.width + 1) {
+                return;
+              }
+              unawaited(
+                controller.goToPosition(
+                  documentOffset: Offset(0, controller.visibleRect.top),
+                  zoom: size.width / width,
+                ),
+              );
+              _pdfAutoZoom = controller.currentZoom;
+              _pdfResizeTop = controller.visibleRect.top;
+            },
+            onViewerReady: (document, controller) async {
               if (!mounted) return;
+              _pdfAutoZoom = controller.currentZoom;
               setState(() => _totalPages = document.pages.length);
               try {
                 final outline = await document.loadOutline();
@@ -393,11 +443,7 @@ class _BookReaderState extends State<BookReader> {
                 // A missing outline doesn't prevent reading the PDF.
               }
             },
-            onPageChanged: (page) {
-              if (!mounted || page == null) return;
-              setState(() => _page = page);
-              _queueSave();
-            },
+            onPageChanged: _pdfPageChanged,
             errorBannerBuilder: (_, _, _, _) =>
                 const Center(child: Text('This PDF could not be opened.')),
           ),
@@ -406,11 +452,9 @@ class _BookReaderState extends State<BookReader> {
       _readerBar(
         label: _totalPages == 0 ? 'PDF' : '$_page / $_totalPages',
         previous: _totalPages > 0 && _page > 1
-            ? () => _pdf.goToPage(pageNumber: _page - 1)
+            ? () => _goToPdfPage(_page - 1)
             : null,
-        next: _page < _totalPages
-            ? () => _pdf.goToPage(pageNumber: _page + 1)
-            : null,
+        next: _page < _totalPages ? () => _goToPdfPage(_page + 1) : null,
       ),
     ],
   );
