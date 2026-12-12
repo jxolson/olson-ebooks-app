@@ -92,6 +92,16 @@ void main() {
           controller.visibleRect.right,
           greaterThanOrEqualTo(page.right - 1),
         );
+        if (resume) {
+          await tester.binding.setSurfaceSize(const Size(2560, 1795));
+          await tester.pumpAndSettle();
+          await controller.setZoom(page.center, 2, duration: Duration.zero);
+          await tester.pumpAndSettle();
+          expect(controller.currentZoom, closeTo(2, 0.01));
+          await tester.binding.setSurfaceSize(const Size(420, 760));
+          await tester.pumpAndSettle();
+          expect(controller.currentZoom, closeTo(2, 0.01));
+        }
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump(const Duration(milliseconds: 100));
       },

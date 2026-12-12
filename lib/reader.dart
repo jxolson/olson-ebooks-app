@@ -41,6 +41,7 @@ class _BookReaderState extends State<BookReader> {
   var _initialPage = 1;
   var _totalPages = 0;
   double? _pdfResizeTop;
+  double? _pdfAutoZoom;
   var _font = 20.0;
   var _paper = _Paper.light;
   var _fraction = 0.0;
@@ -409,7 +410,10 @@ class _BookReaderState extends State<BookReader> {
               if (previous == null || !controller.isReady) return;
               final width = controller.layout.documentSize.width;
               final contentWidth = width * controller.currentZoom;
-              if (contentWidth <= size.width + 1 ||
+              final autoZoom = _pdfAutoZoom;
+              if (autoZoom == null ||
+                  (contentWidth - width * autoZoom).abs() > 1 ||
+                  contentWidth <= size.width + 1 ||
                   contentWidth > previous.width + 1) {
                 return;
               }
@@ -419,10 +423,12 @@ class _BookReaderState extends State<BookReader> {
                   zoom: size.width / width,
                 ),
               );
+              _pdfAutoZoom = controller.currentZoom;
               _pdfResizeTop = controller.visibleRect.top;
             },
-            onViewerReady: (document, _) async {
+            onViewerReady: (document, controller) async {
               if (!mounted) return;
+              _pdfAutoZoom = controller.currentZoom;
               setState(() => _totalPages = document.pages.length);
               try {
                 final outline = await document.loadOutline();
