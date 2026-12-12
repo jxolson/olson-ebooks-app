@@ -1,0 +1,286 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:html/parser.dart' as html;
+
+import 'opds.dart';
+
+class ServerSettings {
+  ServerSettings(String url, this.username, this.password) : base = _parse(url);
+
+  final Uri base;
+  final String username;
+  final String password;
+
+  static Uri _parse(String input) {
+    final url = Uri.parse(input.trim());
+    if (!['http', 'https'].contains(url.scheme) ||
+        url.host.isEmpty ||
+        url.authority.contains('@') ||
+        url.hasQuery ||
+        url.hasFragment) {
+      throw const FormatException(
+        'Enter an HTTP or HTTPS server URL, without credentials or query parameters.',
+      );
+    }
+    final path = url.path
+        .replaceFirst(RegExp(r'/opds/?$'), '')
+        .replaceFirst(RegExp(r'/+$'), '');
+    return url.replace(path: '$path/');
+  }
+}
+
+class CalibreException implements Exception {
+  const CalibreException(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
+class CalibreClient {
+  CalibreClient(this.settings)
+    : _http = HttpClient()..connectionTimeout = const Duration(seconds: 12);
+
+  final ServerSettings settings;
+  final HttpClient _http;
+  static const _timeout = Duration(seconds: 25);
+
+  Uri get catalog => settings.base.resolve('opds');
+
+  Uri search(String query) => settings.base
+      .resolve('opds/search')
+      .replace(queryParameters: {'query': query});
+
+  void close() => _http.close(force: true);
+
+  Future<HttpClientResponse> _request(
+    Uri uri, {
+    bool basic = false,
+    Map<String, Cookie>? cookies,
+    Map<String, String>? form,
+    String? csrf,
+  }) async {
+    if (uri.scheme != settings.base.scheme ||
+        uri.host != settings.base.host ||
+        uri.port != settings.base.port ||
+        uri.authority.contains('@')) {
+      throw const CalibreException(
+        'The server supplied a link to a different origin.',
+      );
+    }
+    final request = await _http
+        .openUrl(form == null ? 'GET' : 'POST', uri)
+        .timeout(_timeout);
+    request.followRedirects = false;
+    if (basic && settings.username.isNotEmpty) {
+      final credentials = base64Encode(
+        utf8.encode('${settings.username}:${settings.password}'),
+      );
+      request.headers.set(
+        HttpHeaders.authorizationHeader,
+        'Basic $credentials',
+      );
+    }
+    if (cookies != null) request.cookies.addAll(cookies.values);
+    if (csrf != null) request.headers.set('X-CSRFToken', csrf);
+    if (form != null) {
+      request.headers.contentType = ContentType(
+        'application',
+        'x-www-form-urlencoded',
+      );
+      final encoded = utf8.encode(Uri(queryParameters: form).query);
+      request.contentLength = encoded.length;
+      request.add(encoded);
+    }
+    final response = await request.close().timeout(_timeout);
+    if (cookies != null) {
+      for (final cookie in response.cookies) {
+        if (cookie.maxAge != null && cookie.maxAge! <= 0) {
+          cookies.remove(cookie.name);
+        } else {
+          cookies[cookie.name] = cookie;
+        }
+      }
+    }
+    return response;
+  }
+
+  Future<(Uri, HttpClientResponse)> _get(
+    Uri uri, {
+    bool basic = false,
+    Map<String, Cookie>? cookies,
+  }) async {
+    for (var hops = 0; hops < 6; hops++) {
+      final response = await _request(uri, basic: basic, cookies: cookies);
+      final location = response.headers.value(HttpHeaders.locationHeader);
+      if (response.statusCode < 300 ||
+          response.statusCode >= 400 ||
+          location == null) {
+        return (uri, response);
+      }
+      await response.drain<void>().timeout(_timeout);
+      uri = uri.resolve(location);
+    }
+    throw const CalibreException('The server redirected too many times.');
+  }
+
+  Future<void> _requireOk(HttpClientResponse response) async {
+    if (response.statusCode >= 200 && response.statusCode < 300) return;
+    await response.drain<void>().timeout(_timeout);
+    throw CalibreException(switch (response.statusCode) {
+      401 => 'Sign-in failed. Check your Calibre-Web username and password.',
+      403 => 'Access denied. Check your Calibre-Web account permissions.',
+      404 =>
+        'The server could not find this item. Check the server address or refresh the library.',
+      429 => 'Too many attempts. Wait a moment and try again.',
+      _ => 'The server returned HTTP ${response.statusCode}.',
+    });
+  }
+
+  Future<String> _text(HttpClientResponse response) =>
+      response.timeout(_timeout).transform(utf8.decoder).join();
+
+  Future<CatalogFeed> feed(Uri uri) async {
+    final (effective, response) = await _get(uri, basic: true);
+    await _requireOk(response);
+    return CatalogFeed.parse(await _text(response), effective);
+  }
+
+  Future<Uint8List> cover(Uri uri) async {
+    final (_, response) = await _get(uri, basic: true);
+    await _requireOk(response);
+    final data = BytesBuilder(copy: false);
+    await for (final part in response.timeout(_timeout)) {
+      data.add(part);
+      if (data.length > 12 * 1024 * 1024) {
+        throw const CalibreException('Cover image is too large.');
+      }
+    }
+    return data.takeBytes();
+  }
+
+  Future<void> download(BookFormat format, File target) async {
+    final (_, response) = await _get(format.url, basic: true);
+    await _requireOk(response);
+    if (response.headers.contentType?.mimeType == 'text/html') {
+      await response.drain<void>().timeout(_timeout);
+      throw const CalibreException(
+        'The server returned a web page instead of the ebook.',
+      );
+    }
+    final sink = target.openWrite();
+    try {
+      await sink.addStream(response.timeout(_timeout));
+    } finally {
+      await sink.close();
+    }
+  }
+
+  Future<String> sendToReader(BookFormat format) async {
+    final segments = format.url.pathSegments;
+    final opds = segments.lastIndexOf('opds');
+    final id =
+        opds >= 0 &&
+            segments.length > opds + 3 &&
+            segments[opds + 1] == 'download'
+        ? int.tryParse(segments[opds + 2])
+        : null;
+    if (id == null || !format.sendable) {
+      throw const CalibreException(
+        'Calibre-Web cannot send this format directly. Download and share it instead.',
+      );
+    }
+    final cookies = <String, Cookie>{};
+    final (_, login) = await _get(
+      settings.base.resolve('login'),
+      cookies: cookies,
+    );
+    await _requireOk(login);
+    final token = _csrf(await _text(login));
+    final loggedIn = await _request(
+      settings.base.resolve('login'),
+      cookies: cookies,
+      form: {
+        'username': settings.username,
+        'password': settings.password,
+        'csrf_token': token,
+      },
+    );
+    final location = loggedIn.headers.value(HttpHeaders.locationHeader);
+    if (loggedIn.statusCode != 302 && loggedIn.statusCode != 303) {
+      await _requireOk(loggedIn);
+      await loggedIn.drain<void>().timeout(_timeout);
+      throw const CalibreException(
+        'Calibre-Web did not accept the web sign-in.',
+      );
+    }
+    await loggedIn.drain<void>().timeout(_timeout);
+    if (location == null ||
+        settings.base.resolve(location).path.endsWith('/login')) {
+      throw const CalibreException(
+        'Calibre-Web did not accept the web sign-in.',
+      );
+    }
+    final (_, page) = await _get(
+      settings.base.resolve('book/$id'),
+      cookies: cookies,
+    );
+    await _requireOk(page);
+    final sessionToken = _findCsrf(await _text(page)) ?? token;
+    final sent = await _request(
+      settings.base.resolve('send/$id/${format.name.toLowerCase()}/0'),
+      cookies: cookies,
+      form: {'csrf_token': sessionToken},
+      csrf: sessionToken,
+    );
+    await _requireOk(sent);
+    final raw = await _text(sent);
+    final Object? payload;
+    try {
+      payload = jsonDecode(raw);
+    } on FormatException {
+      throw const CalibreException(
+        'Calibre-Web did not return a send confirmation.',
+      );
+    }
+    final results = payload is List ? payload : [payload];
+    for (final result in results) {
+      if (result is! Map) continue;
+      final message = result['message'];
+      if (result['type'] != 'success' && message is String) {
+        throw CalibreException(message);
+      }
+    }
+    for (final result in results) {
+      if (result is Map &&
+          result['type'] == 'success' &&
+          result['message'] is String) {
+        return result['message'] as String;
+      }
+    }
+    throw const CalibreException(
+      'Calibre-Web did not return a send confirmation.',
+    );
+  }
+
+  String _csrf(String body) {
+    final token = _findCsrf(body);
+    if (token == null) {
+      throw const CalibreException(
+        'Calibre-Web did not supply a web session token.',
+      );
+    }
+    return token;
+  }
+
+  String? _findCsrf(String body) {
+    final doc = html.parse(body);
+    final token =
+        doc.querySelector('input[name="csrf_token"]')?.attributes['value'] ??
+        doc.querySelector('meta[name="csrf-token"]')?.attributes['content'];
+    return token == null || token.isEmpty ? null : token;
+  }
+}

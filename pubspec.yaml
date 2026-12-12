@@ -1,0 +1,31 @@
+name: olson_ebooks
+description: A private library and offline reader for Calibre-Web.
+publish_to: none
+version: 0.1.0+1
+
+environment:
+  sdk: ^3.12.2
+
+dependencies:
+  flutter:
+    sdk: flutter
+  crypto: ^3.0.7
+  epub_plus: ^5.1.0
+  file_selector: ^1.1.0
+  flutter_html: ^3.0.0
+  flutter_secure_storage: ^10.3.1
+  html: 0.15.6
+  path: ^1.9.1
+  path_provider: ^2.1.5
+  pdfrx: 2.4.8
+  share_plus: ^13.3.1
+  xml: ^6.6.1
+
+dev_dependencies:
+  archive: ^4.7.1
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true

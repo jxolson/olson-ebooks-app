@@ -1,0 +1,77 @@
+name: Preview builds
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.44.3'
+          cache: true
+      - run: flutter pub get --enforce-lockfile
+      - run: flutter build macos --release --no-pub
+      - run: |
+          mv build/macos/Build/Products/Release/olson_ebooks.app "Olson EBooks.app"
+          ditto -c -k --sequesterRsrc --keepParent "Olson EBooks.app" Olson-EBooks-macOS.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Olson-EBooks-macOS
+          path: Olson-EBooks-macOS.zip
+          if-no-files-found: error
+  ios:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.44.3'
+          cache: true
+      - run: flutter pub get --enforce-lockfile
+      - run: flutter build ios --release --no-codesign --no-pub
+      - run: |
+          mkdir Payload
+          mv build/ios/iphoneos/Runner.app Payload/
+          ditto -c -k --keepParent Payload Olson-EBooks-iOS-unsigned.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Olson-EBooks-iOS-unsigned
+          path: Olson-EBooks-iOS-unsigned.ipa
+          if-no-files-found: error
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v5
+        with:
+          path: ${{ runner.tool_cache }}\olson-flutter\3.44.3
+          key: olson-flutter-windows-x64-3.44.3
+      - name: Set up Flutter
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TOOL_CACHE 'olson-flutter\3.44.3'
+          $bin = Join-Path $root 'flutter\bin'
+          if (!(Test-Path (Join-Path $bin 'flutter.bat'))) {
+            $archive = Join-Path $env:RUNNER_TEMP 'flutter-3.44.3.zip'
+            curl.exe --fail --location --silent --show-error 'https://storage.googleapis.com/flutter_infra_release/releases/stable/windows/flutter_windows_3.44.3-stable.zip' --output $archive
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            New-Item -ItemType Directory -Force -Path $root | Out-Null
+            tar.exe -xf $archive -C $root
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $bin
+      - run: flutter pub get --enforce-lockfile
+      - run: flutter build windows --release --no-pub
+      - run: Compress-Archive -Path 'build/windows/x64/runner/Release/*' -DestinationPath Olson-EBooks-Windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Olson-EBooks-Windows-x64
+          path: Olson-EBooks-Windows-x64.zip
+          if-no-files-found: error

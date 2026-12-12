@@ -1,0 +1,1288 @@
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:file_selector/file_selector.dart';
+import 'package:flutter/material.dart';
+import 'package:share_plus/share_plus.dart';
+
+import 'calibre.dart';
+import 'opds.dart';
+import 'reader.dart';
+import 'storage.dart';
+
+void main() => runApp(const OlsonApp());
+
+const _offline = OfflineLibrary();
+const _settings = SettingsStore();
+const _green = Color(0xff21594a);
+const _paper = Color(0xfff7f6ef);
+
+class OlsonApp extends StatelessWidget {
+  const OlsonApp({super.key});
+
+  @override
+  Widget build(BuildContext context) => MaterialApp(
+    title: 'Olson EBooks',
+    debugShowCheckedModeBanner: false,
+    theme: ThemeData(
+      colorScheme: ColorScheme.fromSeed(seedColor: _green, surface: _paper),
+      scaffoldBackgroundColor: _paper,
+      inputDecorationTheme: const InputDecorationTheme(
+        border: OutlineInputBorder(),
+      ),
+      appBarTheme: const AppBarTheme(
+        backgroundColor: _paper,
+        surfaceTintColor: Colors.transparent,
+      ),
+    ),
+    home: const _Home(),
+  );
+}
+
+String _problem(Object error) => switch (error) {
+  SocketException() =>
+    'Could not reach the server. Connect to your home network or Tailscale and check the address.',
+  CalibreException() => error.message,
+  FormatException() => error.message,
+  _ => 'Something went wrong. Check the connection or try again.',
+};
+
+void _notice(BuildContext context, String text) =>
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+
+class _Home extends StatefulWidget {
+  const _Home();
+  @override
+  State<_Home> createState() => _HomeState();
+}
+
+class _HomeState extends State<_Home> {
+  final _search = TextEditingController();
+  CalibreClient? _client;
+  CatalogFeed? _root;
+  CatalogFeed? _feed;
+  Uri? _active;
+  final _path = <(String, Uri)>[];
+  final _covers = <Uri, Future<Uint8List>>{};
+  List<CatalogEntry> _entries = [];
+  var _offlineTab = false;
+  var _grid = true;
+  var _loading = true;
+  var _more = false;
+  var _sort = 'Server order';
+  String? _format;
+  String? _error;
+  int _request = 0;
+  late Future<List<LocalBook>> _downloads;
+
+  @override
+  void initState() {
+    super.initState();
+    _downloads = _offline.list();
+    _restore();
+  }
+
+  Future<void> _restore() async {
+    try {
+      final settings = await _settings.read();
+      if (!mounted) return;
+      if (settings != null) {
+        await _connect(CalibreClient(settings));
+      } else {
+        setState(() => _loading = false);
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _loading = false;
+          _error =
+              'Could not open secure credential storage. Check that your system keychain is available.';
+        });
+      }
+    }
+  }
+
+  Future<void> _connect(CalibreClient client, [CatalogFeed? root]) async {
+    _client?.close();
+    _client = client;
+    _root = root;
+    _covers.clear();
+    _path.clear();
+    _search.clear();
+    await _open(null);
+  }
+
+  Future<void> _open(Uri? url) async {
+    final client = _client;
+    if (client == null) return;
+    final request = ++_request;
+    setState(() {
+      _loading = true;
+      _more = false;
+      _error = null;
+      _entries = [];
+      _feed = null;
+      _active = url;
+    });
+    try {
+      final root = _root ?? await client.feed(client.catalog);
+      final recent = root.entries
+          .where((e) => e.subsection?.pathSegments.lastOrNull == 'new')
+          .firstOrNull
+          ?.subsection;
+      final feed = url == null
+          ? (recent == null ? root : await client.feed(recent))
+          : await client.feed(url);
+      if (!mounted || request != _request) return;
+      setState(() {
+        _root = root;
+        _entries = feed.entries;
+        _feed = feed;
+        _loading = false;
+      });
+    } catch (error) {
+      if (!mounted || request != _request) return;
+      setState(() {
+        _error = _problem(error);
+        _loading = false;
+      });
+    }
+  }
+
+  Future<void> _next() async {
+    final url = _feed?.next;
+    if (url == null || _more) return;
+    final generation = _request;
+    setState(() => _more = true);
+    try {
+      final result = await _client!.feed(url);
+      if (!mounted || generation != _request) return;
+      setState(() {
+        final keys = _entries.map((entry) => entry.id).toSet();
+        _entries = [
+          ..._entries,
+          ...result.entries.where((entry) => keys.add(entry.id)),
+        ];
+        _feed = result.next == url
+            ? CatalogFeed(result.title, result.entries, null)
+            : result;
+      });
+    } catch (error) {
+      if (mounted && generation == _request) _notice(context, _problem(error));
+    } finally {
+      if (mounted && generation == _request) setState(() => _more = false);
+    }
+  }
+
+  void _browse(String title, Uri url, {bool topLevel = false}) {
+    if (topLevel) {
+      _path.clear();
+      _search.clear();
+    }
+    _path.add((title, url));
+    _open(url);
+  }
+
+  void _back() {
+    if (_path.isNotEmpty) _path.removeLast();
+    if (_path.isEmpty) _search.clear();
+    _open(_path.lastOrNull?.$2);
+  }
+
+  void _submit(String input) {
+    final query = input.trim();
+    _path.clear();
+    if (query.isEmpty) {
+      _open(null);
+    } else {
+      _browse('Results for “$query”', _client!.search(query));
+    }
+  }
+
+  Future<void> _setup() async {
+    final result = await Navigator.push<(CalibreClient, CatalogFeed)>(
+      context,
+      MaterialPageRoute(builder: (_) => _Setup(initial: _client?.settings)),
+    );
+    if (result == null) return;
+    if (!mounted) {
+      result.$1.close();
+      return;
+    }
+    _offlineTab = false;
+    await _connect(result.$1, result.$2);
+  }
+
+  void _reloadDownloads() => setState(() => _downloads = _offline.list());
+
+  Future<void> _showBook(CatalogEntry entry) async {
+    await Navigator.push<void>(
+      context,
+      MaterialPageRoute(
+        builder: (_) =>
+            _Detail(client: _client!, book: entry, cover: _coverFor(entry)),
+      ),
+    );
+    if (mounted) _reloadDownloads();
+  }
+
+  Future<Uint8List>? _coverFor(CatalogEntry entry) {
+    final uri = entry.cover;
+    return uri == null
+        ? null
+        : _covers.putIfAbsent(uri, () => _client!.cover(uri));
+  }
+
+  @override
+  void dispose() {
+    _search.dispose();
+    _client?.close();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, constraints) {
+      final wide = constraints.maxWidth >= 760;
+      return Scaffold(
+        appBar: AppBar(
+          title: const Text(
+            'Olson EBooks',
+            style: TextStyle(fontWeight: FontWeight.w800, letterSpacing: -0.6),
+          ),
+          actions: [
+            IconButton(
+              onPressed: _setup,
+              tooltip: 'Server settings',
+              icon: const Icon(Icons.settings_outlined),
+            ),
+            const SizedBox(width: 8),
+          ],
+        ),
+        bottomNavigationBar: wide
+            ? null
+            : NavigationBar(
+                selectedIndex: _offlineTab ? 1 : 0,
+                onDestinationSelected: (value) =>
+                    setState(() => _offlineTab = value == 1),
+                destinations: const [
+                  NavigationDestination(
+                    icon: Icon(Icons.local_library_outlined),
+                    label: 'Library',
+                  ),
+                  NavigationDestination(
+                    icon: Icon(Icons.download_for_offline_outlined),
+                    label: 'Downloads',
+                  ),
+                ],
+              ),
+        body: Row(
+          children: [
+            if (wide)
+              NavigationRail(
+                extended: constraints.maxWidth >= 1000,
+                backgroundColor: _paper,
+                selectedIndex: _offlineTab ? 1 : 0,
+                onDestinationSelected: (index) =>
+                    setState(() => _offlineTab = index == 1),
+                destinations: const [
+                  NavigationRailDestination(
+                    icon: Icon(Icons.local_library_outlined),
+                    label: Text('Library'),
+                  ),
+                  NavigationRailDestination(
+                    icon: Icon(Icons.download_for_offline_outlined),
+                    label: Text('Downloads'),
+                  ),
+                ],
+              ),
+            if (wide) const VerticalDivider(width: 1),
+            Expanded(
+              child: SafeArea(
+                bottom: wide,
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 1280),
+                    child: _offlineTab ? _downloadView() : _catalogView(),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    },
+  );
+
+  Widget _catalogView() {
+    if (_client == null && !_loading) {
+      return _Empty(
+        icon: Icons.auto_stories_outlined,
+        title: 'Your library, anywhere',
+        subtitle:
+            _error ??
+            'Connect to your Calibre-Web library over your home network or Tailscale.',
+        action: FilledButton.icon(
+          onPressed: _setup,
+          icon: const Icon(Icons.add_link),
+          label: const Text('Connect to server'),
+        ),
+      );
+    }
+    final navigation = _entries.where(
+      (entry) => entry.subsection != null && entry.formats.isEmpty,
+    );
+    final books = _entries.where((entry) => entry.formats.isNotEmpty).toList();
+    switch (_sort) {
+      case 'Title':
+        books.sort(
+          (a, b) => a.title.toLowerCase().compareTo(b.title.toLowerCase()),
+        );
+      case 'Author':
+        books.sort(
+          (a, b) => (a.authors.firstOrNull ?? '').toLowerCase().compareTo(
+            (b.authors.firstOrNull ?? '').toLowerCase(),
+          ),
+        );
+      case 'Newest':
+        books.sort(
+          (a, b) => (b.updated?.millisecondsSinceEpoch ?? 0).compareTo(
+            a.updated?.millisecondsSinceEpoch ?? 0,
+          ),
+        );
+    }
+    final formats =
+        books
+            .expand((entry) => entry.formats.map((format) => format.name))
+            .toSet()
+            .toList()
+          ..sort();
+    final visible = books
+        .where(
+          (entry) =>
+              _format == null ||
+              entry.formats.any((format) => format.name == _format),
+        )
+        .toList();
+    final sections =
+        _root?.entries.where((entry) => entry.subsection != null).toList() ??
+        [];
+    final title = _path.lastOrNull?.$1 ?? 'Recently added';
+    return RefreshIndicator(
+      onRefresh: () {
+        _root = null;
+        return _open(_active);
+      },
+      child: CustomScrollView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        slivers: [
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(22, 12, 22, 14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  _Masthead(
+                    title: _root?.title.isNotEmpty == true
+                        ? _root!.title
+                        : 'Your reading room',
+                    subtitle: 'YOUR PERSONAL LIBRARY',
+                    icon: Icons.auto_stories_outlined,
+                  ),
+                  const SizedBox(height: 18),
+                  TextField(
+                    controller: _search,
+                    enabled: _client != null,
+                    textInputAction: TextInputAction.search,
+                    onSubmitted: _submit,
+                    decoration: InputDecoration(
+                      labelText: 'Search the library',
+                      hintText: 'Title, author, or keyword',
+                      prefixIcon: const Icon(Icons.search),
+                      suffixIcon: IconButton(
+                        tooltip: 'Search',
+                        onPressed: _client == null
+                            ? null
+                            : () => _submit(_search.text),
+                        icon: const Icon(Icons.arrow_forward),
+                      ),
+                    ),
+                  ),
+                  if (sections.isNotEmpty) ...[
+                    const SizedBox(height: 14),
+                    SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        children: [
+                          for (final entry in sections)
+                            if (entry.subsection!.pathSegments.lastOrNull !=
+                                'new')
+                              Padding(
+                                padding: const EdgeInsets.only(right: 8),
+                                child: ActionChip(
+                                  label: Text(entry.title),
+                                  onPressed: () => _browse(
+                                    entry.title,
+                                    entry.subsection!,
+                                    topLevel: true,
+                                  ),
+                                ),
+                              ),
+                        ],
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 16),
+                  Row(
+                    children: [
+                      if (_path.isNotEmpty)
+                        IconButton(
+                          onPressed: _back,
+                          tooltip: 'Back to previous shelf',
+                          icon: const Icon(Icons.arrow_back),
+                        ),
+                      Expanded(
+                        child: Text(
+                          title,
+                          style: Theme.of(context).textTheme.headlineSmall
+                              ?.copyWith(fontWeight: FontWeight.w700),
+                        ),
+                      ),
+                      IconButton(
+                        onPressed: _client == null
+                            ? null
+                            : () {
+                                _root = null;
+                                _open(_active);
+                              },
+                        icon: const Icon(Icons.refresh),
+                        tooltip: 'Refresh library',
+                      ),
+                      IconButton(
+                        onPressed: () => setState(() => _grid = !_grid),
+                        tooltip: _grid ? 'List view' : 'Cover grid',
+                        icon: Icon(
+                          _grid
+                              ? Icons.view_list_outlined
+                              : Icons.grid_view_outlined,
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (books.isNotEmpty)
+                    Wrap(
+                      spacing: 8,
+                      children: [
+                        PopupMenuButton<String>(
+                          tooltip: 'Sort books',
+                          onSelected: (value) => setState(() => _sort = value),
+                          itemBuilder: (_) => [
+                            for (final value in [
+                              'Server order',
+                              'Title',
+                              'Author',
+                              'Newest',
+                            ])
+                              PopupMenuItem(value: value, child: Text(value)),
+                          ],
+                          child: Chip(
+                            avatar: const Icon(Icons.sort, size: 16),
+                            label: Text(_sort),
+                          ),
+                        ),
+                        PopupMenuButton<String>(
+                          tooltip: 'Filter by format',
+                          onSelected: (value) => setState(
+                            () => _format = value.isEmpty ? null : value,
+                          ),
+                          itemBuilder: (_) => [
+                            const PopupMenuItem(
+                              value: '',
+                              child: Text('All formats'),
+                            ),
+                            for (final format in formats)
+                              PopupMenuItem(value: format, child: Text(format)),
+                          ],
+                          child: Chip(
+                            avatar: const Icon(Icons.filter_list, size: 16),
+                            label: Text(_format ?? 'All formats'),
+                          ),
+                        ),
+                      ],
+                    ),
+                ],
+              ),
+            ),
+          ),
+          if (_loading)
+            const SliverToBoxAdapter(
+              child: Padding(
+                padding: EdgeInsets.all(32),
+                child: Center(child: CircularProgressIndicator()),
+              ),
+            )
+          else if (_error != null)
+            SliverToBoxAdapter(
+              child: _Empty(
+                icon: Icons.cloud_off_outlined,
+                title: 'Library unavailable',
+                subtitle: _error!,
+                action: OutlinedButton(
+                  onPressed: () => _open(_active),
+                  child: const Text('Try again'),
+                ),
+              ),
+            )
+          else ...[
+            SliverList.list(
+              children: [
+                for (final entry in navigation)
+                  ListTile(
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 24),
+                    leading: const Icon(Icons.folder_outlined),
+                    title: Text(entry.title),
+                    subtitle: entry.description.isEmpty
+                        ? null
+                        : Text(entry.description),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () => _browse(entry.title, entry.subsection!),
+                  ),
+              ],
+            ),
+            if (_grid)
+              SliverPadding(
+                padding: const EdgeInsets.symmetric(horizontal: 22),
+                sliver: SliverGrid.builder(
+                  gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+                    maxCrossAxisExtent: 190,
+                    mainAxisSpacing: 18,
+                    crossAxisSpacing: 14,
+                    childAspectRatio: 0.68,
+                  ),
+                  itemCount: visible.length,
+                  itemBuilder: (_, index) => _BookTile(
+                    book: visible[index],
+                    cover: _coverFor(visible[index]),
+                    onTap: () => _showBook(visible[index]),
+                  ),
+                ),
+              )
+            else
+              SliverList.builder(
+                itemCount: visible.length,
+                itemBuilder: (_, index) {
+                  final book = visible[index];
+                  return ListTile(
+                    contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 24,
+                      vertical: 4,
+                    ),
+                    leading: SizedBox(
+                      width: 38,
+                      height: 54,
+                      child: _Cover(book: book, data: _coverFor(book)),
+                    ),
+                    title: Text(book.title),
+                    subtitle: Text(book.authors.join(', ')),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () => _showBook(book),
+                  );
+                },
+              ),
+            if (visible.isEmpty && navigation.isEmpty)
+              const SliverToBoxAdapter(
+                child: _Empty(
+                  icon: Icons.search_off,
+                  title: 'No books found',
+                  subtitle: 'Try a different search, shelf, or format.',
+                ),
+              ),
+            if (_feed?.next != null)
+              SliverToBoxAdapter(
+                child: Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: OutlinedButton(
+                      onPressed: _more ? null : _next,
+                      child: Text(_more ? 'Loading…' : 'Load more books'),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+          const SliverToBoxAdapter(child: SizedBox(height: 24)),
+        ],
+      ),
+    );
+  }
+
+  Widget _downloadView() => FutureBuilder<List<LocalBook>>(
+    future: _downloads,
+    builder: (context, snapshot) => ListView(
+      padding: const EdgeInsets.all(22),
+      children: [
+        const _Masthead(
+          title: 'Available offline',
+          subtitle: 'YOUR DOWNLOADS',
+          icon: Icons.download_done,
+        ),
+        const SizedBox(height: 18),
+        if (snapshot.connectionState != ConnectionState.done)
+          const Center(child: CircularProgressIndicator())
+        else if (snapshot.hasError)
+          _Empty(
+            icon: Icons.cloud_off_outlined,
+            title: 'Downloads unavailable',
+            subtitle: 'Local storage could not be read.',
+            action: OutlinedButton(
+              onPressed: _reloadDownloads,
+              child: const Text('Retry'),
+            ),
+          )
+        else if (snapshot.data!.isEmpty)
+          const _Empty(
+            icon: Icons.download_for_offline_outlined,
+            title: 'Nothing downloaded yet',
+            subtitle:
+                'Download a format from any book to keep it here, even when you’re offline.',
+          )
+        else
+          for (final book in snapshot.data!)
+            ListTile(
+              leading: const Icon(Icons.book_outlined),
+              title: Text(book.title),
+              subtitle: Text(
+                [
+                  book.authors,
+                  book.format,
+                ].where((value) => value.isNotEmpty).join(' · '),
+              ),
+              onTap: ['EPUB', 'PDF'].contains(book.format)
+                  ? () => _read(context, book)
+                  : () => _fileAction(context, book, share: !Platform.isLinux),
+              trailing: Builder(
+                builder: (buttonContext) => PopupMenuButton<String>(
+                  tooltip: 'Download actions',
+                  onSelected: (action) async {
+                    if (action == 'Remove') {
+                      final remove = await showDialog<bool>(
+                        context: context,
+                        builder: (context) => AlertDialog(
+                          title: const Text('Remove download?'),
+                          content: const Text(
+                            'This removes the local copy and its reading progress, not the book on your server.',
+                          ),
+                          actions: [
+                            TextButton(
+                              onPressed: () => Navigator.pop(context, false),
+                              child: const Text('Cancel'),
+                            ),
+                            FilledButton(
+                              onPressed: () => Navigator.pop(context, true),
+                              child: const Text('Remove'),
+                            ),
+                          ],
+                        ),
+                      );
+                      if (remove != true || !mounted) return;
+                      try {
+                        await _offline.remove(book);
+                        if (mounted) _reloadDownloads();
+                      } catch (error) {
+                        if (context.mounted) _notice(context, _problem(error));
+                      }
+                    } else if (buttonContext.mounted) {
+                      await _fileAction(
+                        buttonContext,
+                        book,
+                        share: action == 'Share / Open in…',
+                      );
+                    }
+                  },
+                  itemBuilder: (_) => [
+                    if (!Platform.isLinux)
+                      const PopupMenuItem(
+                        value: 'Share / Open in…',
+                        child: Text('Share / Open in…'),
+                      ),
+                    if (!Platform.isIOS)
+                      const PopupMenuItem(
+                        value: 'Save as…',
+                        child: Text('Save as…'),
+                      ),
+                    const PopupMenuItem(
+                      value: 'Remove',
+                      child: Text('Remove download'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+      ],
+    ),
+  );
+}
+
+class _Setup extends StatefulWidget {
+  const _Setup({this.initial});
+  final ServerSettings? initial;
+
+  @override
+  State<_Setup> createState() => _SetupState();
+}
+
+class _SetupState extends State<_Setup> {
+  late final _url = TextEditingController(
+    text: widget.initial?.base.toString() ?? 'http://192.168.6.150:8083',
+  );
+  late final _user = TextEditingController(text: widget.initial?.username);
+  late final _password = TextEditingController(text: widget.initial?.password);
+  bool _busy = false;
+  bool _hide = true;
+  String? _error;
+
+  Future<void> _save() async {
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    CalibreClient? client;
+    try {
+      final settings = ServerSettings(
+        _url.text,
+        _user.text.trim(),
+        _password.text,
+      );
+      client = CalibreClient(settings);
+      final root = await client.feed(client.catalog);
+      if (!mounted) return;
+      try {
+        await _settings.write(settings);
+      } catch (_) {
+        throw const CalibreException(
+          'Could not save credentials. Unlock or enable your system keychain and try again.',
+        );
+      }
+      if (!mounted) return;
+      Navigator.pop(context, (client, root));
+      client = null;
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          _error = _problem(error);
+          _busy = false;
+        });
+      }
+    } finally {
+      client?.close();
+    }
+  }
+
+  @override
+  void dispose() {
+    _url.dispose();
+    _user.dispose();
+    _password.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: const Text('Server settings')),
+    body: SafeArea(
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 550),
+          child: ListView(
+            padding: const EdgeInsets.all(22),
+            children: [
+              const _Masthead(
+                title: 'Connect your library',
+                subtitle: 'CALIBRE-WEB',
+                icon: Icons.link,
+              ),
+              const SizedBox(height: 20),
+              const Text(
+                'Enter the address you use to open Calibre-Web at home or over Tailscale. If the server allows anonymous access, leave the login blank.',
+              ),
+              const SizedBox(height: 20),
+              TextField(
+                controller: _url,
+                enabled: !_busy,
+                keyboardType: TextInputType.url,
+                decoration: const InputDecoration(labelText: 'Server URL'),
+              ),
+              const SizedBox(height: 14),
+              TextField(
+                controller: _user,
+                enabled: !_busy,
+                autocorrect: false,
+                decoration: const InputDecoration(labelText: 'Username'),
+              ),
+              const SizedBox(height: 14),
+              TextField(
+                controller: _password,
+                enabled: !_busy,
+                obscureText: _hide,
+                onSubmitted: (_) => _save(),
+                decoration: InputDecoration(
+                  labelText: 'Password',
+                  suffixIcon: IconButton(
+                    tooltip: _hide ? 'Show password' : 'Hide password',
+                    onPressed: () => setState(() => _hide = !_hide),
+                    icon: Icon(
+                      _hide
+                          ? Icons.visibility_outlined
+                          : Icons.visibility_off_outlined,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 14),
+              const Text(
+                'Use HTTP only on a trusted network. When available, prefer HTTPS. Credentials are saved in your system’s secure storage.',
+              ),
+              if (_error != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 14),
+                  child: Text(
+                    _error!,
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.error,
+                    ),
+                  ),
+                ),
+              const SizedBox(height: 20),
+              FilledButton.icon(
+                onPressed: _busy ? null : _save,
+                icon: _busy
+                    ? const SizedBox.square(
+                        dimension: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.check),
+                label: Text(_busy ? 'Connecting…' : 'Connect and save'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+class _Detail extends StatefulWidget {
+  const _Detail({required this.client, required this.book, this.cover});
+  final CalibreClient client;
+  final CatalogEntry book;
+  final Future<Uint8List>? cover;
+  @override
+  State<_Detail> createState() => _DetailState();
+}
+
+class _DetailState extends State<_Detail> {
+  final _saved = <String, LocalBook>{};
+  String? _busy;
+
+  @override
+  void initState() {
+    super.initState();
+    _restoreDownloads();
+  }
+
+  Future<void> _restoreDownloads() async {
+    for (final format in widget.book.formats) {
+      try {
+        final book = await _offline.find(widget.client, widget.book, format);
+        if (!mounted) return;
+        if (book != null) setState(() => _saved[format.name] = book);
+      } on FileSystemException {
+        return;
+      }
+    }
+  }
+
+  Future<void> _act(
+    BuildContext buttonContext,
+    BookFormat format,
+    String action,
+  ) async {
+    if (_busy != null) return;
+    setState(() => _busy = format.name);
+    try {
+      if (action == 'send') {
+        final message = await widget.client.sendToReader(format);
+        if (mounted) _notice(context, message);
+        return;
+      }
+      final book =
+          _saved[format.name] ??
+          await _offline.download(widget.client, widget.book, format);
+      if (!mounted) return;
+      setState(() => _saved[format.name] = book);
+      if (action == 'read') {
+        await _read(context, book);
+      } else if ((action == 'share' || action == 'save') &&
+          buttonContext.mounted) {
+        await _fileAction(buttonContext, book, share: action == 'share');
+      } else if (action == 'download') {
+        _notice(context, 'Saved for offline reading');
+      }
+    } catch (error) {
+      if (mounted) _notice(context, _problem(error));
+    } finally {
+      if (mounted) setState(() => _busy = null);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: const Text('Book details')),
+    body: SafeArea(
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 850),
+          child: ListView(
+            padding: const EdgeInsets.all(22),
+            children: [
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  SizedBox(
+                    width: 104,
+                    height: 150,
+                    child: _Cover(book: widget.book, data: widget.cover),
+                  ),
+                  const SizedBox(width: 18),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          widget.book.title,
+                          style: Theme.of(context).textTheme.headlineMedium
+                              ?.copyWith(fontWeight: FontWeight.w800),
+                        ),
+                        if (widget.book.authors.isNotEmpty)
+                          Text(
+                            widget.book.authors.join(', '),
+                            style: Theme.of(context).textTheme.titleMedium,
+                          ),
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 2,
+                          children: [
+                            for (final tag in widget.book.tags)
+                              Chip(label: Text(tag)),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              if (widget.book.description.isNotEmpty) ...[
+                const SizedBox(height: 20),
+                Text(
+                  'About this book',
+                  style: Theme.of(context).textTheme.titleLarge,
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  widget.book.description,
+                  style: const TextStyle(height: 1.45),
+                ),
+              ],
+              const SizedBox(height: 22),
+              Text(
+                'Formats & devices',
+                style: Theme.of(context).textTheme.titleLarge,
+              ),
+              const SizedBox(height: 10),
+              for (final format in widget.book.formats) _formatCard(format),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
+
+  Widget _formatCard(BookFormat format) => Card(
+    child: Padding(
+      padding: const EdgeInsets.all(14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            _saved.containsKey(format.name)
+                ? '${format.name} · Saved offline'
+                : format.name,
+            style: const TextStyle(fontWeight: FontWeight.w700),
+          ),
+          if (_busy == format.name)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 10),
+              child: LinearProgressIndicator(),
+            ),
+          Wrap(
+            spacing: 7,
+            runSpacing: 4,
+            children: [
+              if (format.readable)
+                FilledButton.icon(
+                  onPressed: _busy == null
+                      ? () => _act(context, format, 'read')
+                      : null,
+                  icon: const Icon(Icons.auto_stories_outlined),
+                  label: const Text('Read'),
+                ),
+              if (!_saved.containsKey(format.name))
+                OutlinedButton.icon(
+                  onPressed: _busy == null
+                      ? () => _act(context, format, 'download')
+                      : null,
+                  icon: const Icon(Icons.download),
+                  label: const Text('Download'),
+                ),
+              if (format.sendable)
+                OutlinedButton.icon(
+                  onPressed: _busy == null
+                      ? () => _act(context, format, 'send')
+                      : null,
+                  icon: const Icon(Icons.send_outlined),
+                  label: const Text('Send to Kindle / e-reader'),
+                ),
+              if (!Platform.isLinux)
+                Builder(
+                  builder: (context) => OutlinedButton(
+                    onPressed: _busy == null
+                        ? () => _act(context, format, 'share')
+                        : null,
+                    child: const Text('Share / Open in…'),
+                  ),
+                ),
+              if (!Platform.isIOS)
+                OutlinedButton(
+                  onPressed: _busy == null
+                      ? () => _act(context, format, 'save')
+                      : null,
+                  child: const Text('Save as…'),
+                ),
+            ],
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
+Future<void> _read(BuildContext context, LocalBook book) =>
+    Navigator.push<void>(
+      context,
+      MaterialPageRoute(builder: (_) => BookReader(book: book)),
+    );
+
+Future<void> _fileAction(
+  BuildContext context,
+  LocalBook book, {
+  required bool share,
+}) async {
+  try {
+    if (share) {
+      final box = context.findRenderObject() as RenderBox?;
+      final origin = box != null && box.hasSize && !box.size.isEmpty
+          ? box.localToGlobal(Offset.zero) & box.size
+          : const Rect.fromLTWH(1, 1, 1, 1);
+      final result = await SharePlus.instance.share(
+        ShareParams(
+          files: [
+            XFile(
+              book.file.path,
+              mimeType: book.mime.isEmpty ? null : book.mime,
+            ),
+          ],
+          fileNameOverrides: [book.filename],
+          sharePositionOrigin: origin,
+        ),
+      );
+      if (result.status == ShareResultStatus.unavailable && context.mounted) {
+        _notice(context, 'Sharing is unavailable on this device.');
+      }
+    } else {
+      final target = await getSaveLocation(suggestedName: book.filename);
+      if (target == null || target.path == book.file.path) return;
+      await book.file.copy(target.path);
+      if (context.mounted) _notice(context, 'Book saved');
+    }
+  } catch (error) {
+    if (context.mounted) _notice(context, _problem(error));
+  }
+}
+
+class _Masthead extends StatelessWidget {
+  const _Masthead({
+    required this.title,
+    required this.subtitle,
+    required this.icon,
+  });
+  final String title;
+  final String subtitle;
+  final IconData icon;
+
+  @override
+  Widget build(BuildContext context) => DecoratedBox(
+    decoration: BoxDecoration(
+      borderRadius: BorderRadius.circular(20),
+      gradient: const LinearGradient(colors: [_green, Color(0xff143931)]),
+    ),
+    child: Padding(
+      padding: const EdgeInsets.all(24),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  subtitle,
+                  style: const TextStyle(
+                    color: Color(0xffc4ddd0),
+                    letterSpacing: 2,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  title,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 30,
+                    height: 1.12,
+                    fontWeight: FontWeight.w700,
+                    fontFamily: 'serif',
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 14),
+          Icon(icon, size: 44, color: const Color(0xffdece99)),
+        ],
+      ),
+    ),
+  );
+}
+
+class _Empty extends StatelessWidget {
+  const _Empty({
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    this.action,
+  });
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final Widget? action;
+
+  @override
+  Widget build(BuildContext context) => Center(
+    child: ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 400),
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 44, color: _green),
+            const SizedBox(height: 14),
+            Text(
+              title,
+              textAlign: TextAlign.center,
+              style: Theme.of(context).textTheme.headlineSmall,
+            ),
+            const SizedBox(height: 6),
+            Text(subtitle, textAlign: TextAlign.center),
+            if (action != null) ...[const SizedBox(height: 18), action!],
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
+class _BookTile extends StatelessWidget {
+  const _BookTile({required this.book, this.cover, required this.onTap});
+  final CatalogEntry book;
+  final Future<Uint8List>? cover;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) => InkWell(
+    borderRadius: BorderRadius.circular(10),
+    onTap: onTap,
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Expanded(
+          child: _Cover(book: book, data: cover),
+        ),
+        const SizedBox(height: 7),
+        Text(
+          book.title,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(fontWeight: FontWeight.w700),
+        ),
+        Text(
+          book.authors.join(', '),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
+      ],
+    ),
+  );
+}
+
+class _Cover extends StatelessWidget {
+  const _Cover({required this.book, this.data});
+  final CatalogEntry book;
+  final Future<Uint8List>? data;
+
+  @override
+  Widget build(BuildContext context) {
+    const shades = [
+      Color(0xff376458),
+      Color(0xff85543b),
+      Color(0xff425b78),
+      Color(0xff736248),
+    ];
+    final shade =
+        shades[book.title.codeUnits.fold<int>(0, (sum, value) => sum + value) %
+            shades.length];
+    Widget placeholder() => Container(
+      color: shade,
+      alignment: Alignment.center,
+      child: const Icon(Icons.menu_book_rounded, color: Color(0xfff4e0b3)),
+    );
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(8),
+      child: SizedBox.expand(
+        child: FutureBuilder<Uint8List>(
+          future: data,
+          builder: (context, snapshot) => snapshot.hasData
+              ? Image.memory(
+                  snapshot.data!,
+                  fit: BoxFit.cover,
+                  errorBuilder: (_, _, _) => placeholder(),
+                )
+              : placeholder(),
+        ),
+      ),
+    );
+  }
+}
