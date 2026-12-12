@@ -49,10 +49,24 @@ jobs:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
-      - uses: subosito/flutter-action@v2
+      - uses: actions/cache@v5
         with:
-          flutter-version: '3.44.3'
-          cache: true
+          path: ${{ runner.tool_cache }}\olson-flutter\3.44.3
+          key: olson-flutter-windows-x64-3.44.3
+      - name: Set up Flutter
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TOOL_CACHE 'olson-flutter\3.44.3'
+          $bin = Join-Path $root 'flutter\bin'
+          if (!(Test-Path (Join-Path $bin 'flutter.bat'))) {
+            $archive = Join-Path $env:RUNNER_TEMP 'flutter-3.44.3.zip'
+            curl.exe --fail --location --silent --show-error 'https://storage.googleapis.com/flutter_infra_release/releases/stable/windows/flutter_windows_3.44.3-stable.zip' --output $archive
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            New-Item -ItemType Directory -Force -Path $root | Out-Null
+            tar.exe -xf $archive -C $root
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $bin
       - run: flutter pub get --enforce-lockfile
       - run: flutter build windows --release --no-pub
       - run: Compress-Archive -Path 'build/windows/x64/runner/Release/*' -DestinationPath Olson-EBooks-Windows-x64.zip
