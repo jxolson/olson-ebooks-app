@@ -75,6 +75,36 @@ void main() {
       await tester.tap(find.text('Library'));
       await tester.pumpAndSettle();
       expect(find.text('Library unavailable'), findsOneWidget);
+
+      await tester.runAsync(() async {
+        await tester.tap(find.text('Downloads'));
+        for (
+          var i = 0;
+          i < 100 && find.text(entry.title).evaluate().isEmpty;
+          i++
+        ) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+          await tester.pump(const Duration(milliseconds: 20));
+        }
+      });
+      expect(find.text(entry.title), findsOneWidget);
+      await tester.tap(find.byTooltip('Download actions'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Remove download'));
+      await tester.pumpAndSettle();
+      await tester.runAsync(() async {
+        await tester.tap(find.text('Remove'));
+        for (
+          var i = 0;
+          i < 100 && find.text('Nothing downloaded yet').evaluate().isEmpty;
+          i++
+        ) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+          await tester.pump(const Duration(milliseconds: 20));
+        }
+      });
+      expect(find.text('Nothing downloaded yet'), findsOneWidget);
+      expect(find.text(entry.title), findsNothing);
     }, createHttpClient: (_) => _UnreachableHttpClient());
   });
 }

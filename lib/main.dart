@@ -242,7 +242,12 @@ class _HomeState extends State<_Home> {
     await _connect(result.$1, root: result.$2);
   }
 
-  void _reloadDownloads() => setState(() => _downloads = _offline.list());
+  void _reloadDownloads() {
+    final downloads = _offline.list();
+    setState(() {
+      _downloads = downloads;
+    });
+  }
 
   Future<void> _showBook(CatalogEntry entry) async {
     await Navigator.push<void>(
