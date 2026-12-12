@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -15,6 +16,8 @@ void main() {
     'fresh install opens server setup with the Olson library address',
     (tester) async {
       FlutterSecureStorage.setMockInitialValues({});
+      await tester.binding.setSurfaceSize(const Size(800, 800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
       await tester.pumpWidget(const OlsonApp());
       await tester.pumpAndSettle();
       expect(find.text('Your library, anywhere'), findsOneWidget);
@@ -28,6 +31,116 @@ void main() {
       );
     },
   );
+
+  testWidgets(
+    'sets up and switches routes, retaining the active route on failure',
+    (tester) async {
+      FlutterSecureStorage.setMockInitialValues({});
+      final fixture = _CatalogFixture();
+      await _start(tester, fixture);
+      await _tap(tester, find.text('Connect to server'));
+      final fields = find.byType(TextField);
+      await tester.enterText(fields.at(0), 'http://lan.test:8083');
+      await tester.enterText(fields.at(1), 'http://tailscale.test:8083');
+      await _tap(tester, find.text('Connect and save'));
+      expect(find.text('LAN library'), findsOneWidget);
+
+      await _tap(tester, find.byTooltip('Switch connection'));
+      await _tap(tester, _routeItem(ServerRoute.tailscale));
+      expect(find.text('Tailscale library'), findsOneWidget);
+      expect(
+        (await const SettingsStore().read())?.route,
+        ServerRoute.tailscale,
+      );
+
+      fixture.unavailableRoute = ServerRoute.lan;
+      await _tap(tester, find.byTooltip('Switch connection'));
+      await _tap(tester, _routeItem(ServerRoute.lan));
+      expect(find.textContaining('Still using Tailscale'), findsOneWidget);
+      expect(find.text('Tailscale library'), findsOneWidget);
+      expect(
+        (await const SettingsStore().read())?.route,
+        ServerRoute.tailscale,
+      );
+    },
+  );
+
+  testWidgets('search back and clear return to the nested shelf', (
+    tester,
+  ) async {
+    await _savedSettings();
+    await _start(tester, _CatalogFixture());
+    await _tap(tester, find.text('Authors'));
+    await _tap(tester, find.text('Mary Shelley'));
+    expect(find.text('Frankenstein'), findsOneWidget);
+
+    await _search(tester, 'Austen');
+    expect(find.text('Pride and Prejudice'), findsOneWidget);
+    expect(find.byTooltip('Clear search'), findsOneWidget);
+    await _tap(tester, find.byTooltip('Back to previous shelf'));
+    expect(find.text('Mary Shelley'), findsWidgets);
+    expect(find.text('Frankenstein'), findsOneWidget);
+
+    await _search(tester, 'No matches here');
+    expect(find.text('No search matches'), findsOneWidget);
+    await _tap(tester, find.text('Clear search'));
+    expect(find.text('Frankenstein'), findsOneWidget);
+    await _tap(tester, find.byTooltip('Back to previous shelf'));
+    expect(find.text('Mary Shelley'), findsOneWidget);
+    expect(find.text('Frankenstein'), findsNothing);
+  });
+
+  testWidgets('a format filter can be cleared and resets on shelf navigation', (
+    tester,
+  ) async {
+    await _savedSettings();
+    await _start(tester, _CatalogFixture());
+    expect(
+      find.text('Sort and format filter apply to loaded pages.'),
+      findsOneWidget,
+    );
+    await _tap(tester, find.byTooltip('Filter by format'));
+    await _tap(tester, find.text('PDF'));
+    expect(find.text('No PDF books on the loaded pages'), findsOneWidget);
+    await _tap(tester, find.text('Clear filter'));
+    expect(find.text('Frankenstein'), findsOneWidget);
+
+    await _tap(tester, find.byTooltip('Filter by format'));
+    await _tap(tester, find.text('PDF'));
+    await _tap(tester, find.text('Authors'));
+    await _tap(tester, find.text('Mary Shelley'));
+    expect(find.text('Frankenstein'), findsOneWidget);
+    expect(find.text('All formats'), findsOneWidget);
+    await _tap(tester, find.text('Series'));
+    expect(find.text('This shelf is empty'), findsOneWidget);
+  });
+
+  testWidgets('falls back to the root if the optional recent feed fails', (
+    tester,
+  ) async {
+    await _savedSettings();
+    await _start(tester, _CatalogFixture()..recentFails = true);
+    expect(find.text('Library catalog'), findsOneWidget);
+    expect(find.text('Library unavailable'), findsNothing);
+    await _tap(tester, find.widgetWithText(ActionChip, 'Authors'));
+    expect(find.text('Mary Shelley'), findsOneWidget);
+  });
+
+  testWidgets('distinguishes an empty library from a timeout with recovery', (
+    tester,
+  ) async {
+    await _savedSettings();
+    final fixture = _CatalogFixture()..unavailableRoute = ServerRoute.lan;
+    await _start(tester, fixture);
+    expect(find.text('Library unavailable'), findsOneWidget);
+    expect(find.textContaining('took too long'), findsOneWidget);
+    expect(find.text('Server settings'), findsOneWidget);
+    fixture
+      ..unavailableRoute = null
+      ..empty = true;
+    await _tap(tester, find.text('Try again'));
+    expect(find.text('Your library is empty'), findsOneWidget);
+  });
 
   for (final status in [null, 502, 504]) {
     testWidgets(
@@ -55,7 +168,7 @@ void main() {
         });
 
         await HttpOverrides.runZoned(() async {
-          final client = _FixtureClient(settings);
+          final client = _OfflineFixtureClient(settings);
           addTearDown(client.close);
           await tester.runAsync(() async {
             await const OfflineLibrary().download(client, entry, format);
@@ -112,8 +225,91 @@ void main() {
   }
 }
 
+Future<void> _savedSettings() async {
+  FlutterSecureStorage.setMockInitialValues({});
+  await const SettingsStore().write(
+    ServerSettings('http://lan.test:8083', '', ''),
+  );
+}
+
+Finder _routeItem(ServerRoute route) => find.byWidgetPredicate(
+  (widget) =>
+      widget is CheckedPopupMenuItem<ServerRoute> && widget.value == route,
+);
+
+Future<void> _start(WidgetTester tester, _CatalogFixture fixture) async {
+  await tester.binding.setSurfaceSize(const Size(1000, 1000));
+  addTearDown(() => tester.binding.setSurfaceSize(null));
+  await tester.pumpWidget(OlsonApp(createClient: fixture.client));
+  await tester.pumpAndSettle();
+}
+
+Future<void> _tap(WidgetTester tester, Finder target) async {
+  await tester.ensureVisible(target);
+  await tester.tap(target);
+  await tester.pumpAndSettle();
+}
+
+Future<void> _search(WidgetTester tester, String query) async {
+  await tester.enterText(find.byType(TextField), query);
+  await _tap(tester, find.byTooltip('Search'));
+}
+
+class _CatalogFixture {
+  ServerRoute? unavailableRoute;
+  bool recentFails = false;
+  bool empty = false;
+
+  CalibreClient client(ServerSettings settings) =>
+      _FixtureClient(settings, this);
+}
+
 class _FixtureClient extends CalibreClient {
-  _FixtureClient(super.settings);
+  _FixtureClient(super.settings, this.fixture);
+
+  final _CatalogFixture fixture;
+
+  @override
+  Future<CatalogFeed> feed(Uri uri) async {
+    if (settings.route == fixture.unavailableRoute) {
+      throw TimeoutException('Fixture timeout');
+    }
+    final title = '${settings.route.label} library';
+    final base = settings.base;
+    CatalogEntry shelf(String name, String path) =>
+        CatalogEntry(id: path, title: name, subsection: base.resolve(path));
+    CatalogEntry book(String name) => CatalogEntry(
+      id: name,
+      title: name,
+      formats: [
+        BookFormat(
+          'EPUB',
+          'application/epub+zip',
+          base.resolve('opds/download'),
+        ),
+      ],
+    );
+    return CatalogFeed(title, switch (uri.path) {
+      '/opds' when !fixture.empty => [
+        shelf('Recently added', 'opds/new/'),
+        shelf('Authors', 'opds/author'),
+        shelf('Series', 'opds/series'),
+      ],
+      '/opds/new/' when fixture.recentFails => throw const CalibreException(
+        'Recent shelf unavailable',
+      ),
+      '/opds/new/' || '/opds/author/1' => [book('Frankenstein')],
+      '/opds/author' => [shelf('Mary Shelley', 'opds/author/1')],
+      '/opds/search' when uri.queryParameters['query'] == 'Austen' => [
+        book('Pride and Prejudice'),
+      ],
+      _ => [],
+    }, null);
+  }
+}
+
+class _OfflineFixtureClient extends CalibreClient {
+  _OfflineFixtureClient(super.settings);
 
   @override
   Future<void> download(BookFormat format, File target) async {

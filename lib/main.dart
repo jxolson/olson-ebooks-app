@@ -19,7 +19,9 @@ const _green = Color(0xff21594a);
 const _paper = Color(0xfff7f6ef);
 
 class OlsonApp extends StatelessWidget {
-  const OlsonApp({super.key});
+  const OlsonApp({super.key, this.createClient = CalibreClient.new});
+
+  final CalibreClient Function(ServerSettings) createClient;
 
   @override
   Widget build(BuildContext context) => MaterialApp(
@@ -36,11 +38,13 @@ class OlsonApp extends StatelessWidget {
         surfaceTintColor: Colors.transparent,
       ),
     ),
-    home: const _Home(),
+    home: _Home(createClient: createClient),
   );
 }
 
 String _problem(Object error) => switch (error) {
+  TimeoutException() =>
+    'The server took too long to respond. Check your network and try again.',
   SocketException() =>
     'Could not reach the server. Connect to your home network or Tailscale and check the address.',
   CalibreException() => error.message,
@@ -52,7 +56,8 @@ void _notice(BuildContext context, String text) =>
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
 
 class _Home extends StatefulWidget {
-  const _Home();
+  const _Home({required this.createClient});
+  final CalibreClient Function(ServerSettings) createClient;
   @override
   State<_Home> createState() => _HomeState();
 }
@@ -70,8 +75,11 @@ class _HomeState extends State<_Home> {
   var _grid = true;
   var _loading = true;
   var _more = false;
+  var _switching = false;
+  var _showingRecent = false;
   var _sort = 'Server order';
   String? _format;
+  String? _query;
   String? _error;
   int _request = 0;
   bool _selectedTab = false;
@@ -89,7 +97,7 @@ class _HomeState extends State<_Home> {
       final settings = await _settings.read();
       if (!mounted) return;
       if (settings != null) {
-        await _connect(CalibreClient(settings), restoring: true);
+        await _connect(widget.createClient(settings), restoring: true);
       } else {
         setState(() => _loading = false);
       }
@@ -115,6 +123,8 @@ class _HomeState extends State<_Home> {
     _covers.clear();
     _path.clear();
     _search.clear();
+    _query = null;
+    _format = null;
     await _open(null, restoring: restoring);
   }
 
@@ -129,21 +139,30 @@ class _HomeState extends State<_Home> {
       _entries = [];
       _feed = null;
       _active = url;
+      _showingRecent = false;
     });
     try {
       final root = _root ?? await client.feed(client.catalog);
       final recent = root.entries
-          .where((e) => e.subsection?.pathSegments.lastOrNull == 'new')
+          .where((entry) => _isRecent(entry.subsection))
           .firstOrNull
           ?.subsection;
-      final feed = url == null
-          ? (recent == null ? root : await client.feed(recent))
-          : await client.feed(url);
+      var feed = root;
+      if (url != null) {
+        feed = await client.feed(url);
+      } else if (recent != null) {
+        try {
+          feed = await client.feed(recent);
+        } on Exception {
+          feed = root;
+        }
+      }
       if (!mounted || request != _request) return;
       setState(() {
         _root = root;
         _entries = feed.entries;
         _feed = feed;
+        _showingRecent = url == null && !identical(feed, root);
         _loading = false;
       });
     } catch (error) {
@@ -206,34 +225,58 @@ class _HomeState extends State<_Home> {
   }
 
   void _browse(String title, Uri url, {bool topLevel = false}) {
-    if (topLevel) {
-      _path.clear();
+    if (topLevel) _path.clear();
+    if (topLevel || _query != null) {
+      _query = null;
       _search.clear();
     }
+    _format = null;
     _path.add((title, url));
     _open(url);
   }
 
   void _back() {
+    if (_query != null) {
+      _clearSearch();
+      return;
+    }
     if (_path.isNotEmpty) _path.removeLast();
-    if (_path.isEmpty) _search.clear();
+    _search.clear();
+    _format = null;
+    _open(_path.lastOrNull?.$2);
+  }
+
+  void _clearSearch() {
+    _search.clear();
+    if (_query == null) {
+      setState(() {});
+      return;
+    }
+    _query = null;
+    _format = null;
     _open(_path.lastOrNull?.$2);
   }
 
   void _submit(String input) {
     final query = input.trim();
-    _path.clear();
     if (query.isEmpty) {
-      _open(null);
-    } else {
-      _browse('Results for “$query”', _client!.search(query));
+      _clearSearch();
+      return;
     }
+    if (_query != query) _format = null;
+    _query = query;
+    _open(_client!.search(query));
   }
 
   Future<void> _setup() async {
     final result = await Navigator.push<(CalibreClient, CatalogFeed)>(
       context,
-      MaterialPageRoute(builder: (_) => _Setup(initial: _client?.settings)),
+      MaterialPageRoute(
+        builder: (_) => _Setup(
+          initial: _client?.settings,
+          createClient: widget.createClient,
+        ),
+      ),
     );
     if (result == null) return;
     if (!mounted) {
@@ -242,6 +285,35 @@ class _HomeState extends State<_Home> {
     }
     _offlineTab = false;
     await _connect(result.$1, root: result.$2);
+  }
+
+  Future<void> _switchRoute(ServerRoute route) async {
+    final previous = _client!.settings;
+    if (_switching || route == previous.route) return;
+    setState(() => _switching = true);
+    final settings = previous.withRoute(route);
+    CalibreClient? candidate;
+    try {
+      candidate = widget.createClient(settings);
+      final root = await candidate.feed(candidate.catalog);
+      if (!mounted) return;
+      await _saveSettings(settings);
+      if (!mounted) return;
+      final connected = candidate;
+      candidate = null;
+      await _connect(connected, root: root);
+    } catch (error) {
+      if (mounted) {
+        _notice(
+          context,
+          'Could not switch to ${route.label}. Still using '
+          '${previous.route.label}. ${_problem(error)}',
+        );
+      }
+    } finally {
+      candidate?.close();
+      if (mounted) setState(() => _switching = false);
+    }
   }
 
   void _reloadDownloads() {
@@ -287,8 +359,47 @@ class _HomeState extends State<_Home> {
             style: TextStyle(fontWeight: FontWeight.w800, letterSpacing: -0.6),
           ),
           actions: [
+            if (_client?.settings case final settings?)
+              PopupMenuButton<ServerRoute>(
+                tooltip: 'Switch connection',
+                enabled: !_switching,
+                onSelected: _switchRoute,
+                itemBuilder: (_) => [
+                  for (final route in ServerRoute.values)
+                    CheckedPopupMenuItem(
+                      value: route,
+                      checked: route == settings.route,
+                      enabled:
+                          route == ServerRoute.lan ||
+                          settings.tailscale != null,
+                      child: Text(
+                        route == ServerRoute.tailscale &&
+                                settings.tailscale == null
+                            ? 'Tailscale (not set up)'
+                            : route.label,
+                      ),
+                    ),
+                ],
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  child: Row(
+                    children: [
+                      if (_switching)
+                        const SizedBox.square(
+                          dimension: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      else
+                        const Icon(Icons.lan_outlined, size: 18),
+                      const SizedBox(width: 6),
+                      Text(settings.route.label),
+                      const Icon(Icons.arrow_drop_down),
+                    ],
+                  ),
+                ),
+              ),
             IconButton(
-              onPressed: _setup,
+              onPressed: _switching ? null : _setup,
               tooltip: 'Server settings',
               icon: const Icon(Icons.settings_outlined),
             ),
@@ -385,12 +496,13 @@ class _HomeState extends State<_Home> {
           ),
         );
     }
-    final formats =
-        books
-            .expand((entry) => entry.formats.map((format) => format.name))
-            .toSet()
-            .toList()
-          ..sort();
+    final formats = {
+      'EPUB',
+      'PDF',
+      ?_format,
+      for (final book in books)
+        for (final format in book.formats) format.name,
+    }.toList()..sort();
     final visible = books
         .where(
           (entry) =>
@@ -401,7 +513,10 @@ class _HomeState extends State<_Home> {
     final sections =
         _root?.entries.where((entry) => entry.subsection != null).toList() ??
         [];
-    final title = _path.lastOrNull?.$1 ?? 'Recently added';
+    final title = _query != null
+        ? 'Results for “$_query”'
+        : _path.lastOrNull?.$1 ??
+              (_showingRecent ? 'Recently added' : 'Library catalog');
     return RefreshIndicator(
       onRefresh: () {
         _root = null;
@@ -428,17 +543,29 @@ class _HomeState extends State<_Home> {
                     controller: _search,
                     enabled: _client != null,
                     textInputAction: TextInputAction.search,
+                    onChanged: (_) => setState(() {}),
                     onSubmitted: _submit,
                     decoration: InputDecoration(
                       labelText: 'Search the library',
                       hintText: 'Title, author, or keyword',
                       prefixIcon: const Icon(Icons.search),
-                      suffixIcon: IconButton(
-                        tooltip: 'Search',
-                        onPressed: _client == null
-                            ? null
-                            : () => _submit(_search.text),
-                        icon: const Icon(Icons.arrow_forward),
+                      suffixIcon: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (_search.text.isNotEmpty || _query != null)
+                            IconButton(
+                              tooltip: 'Clear search',
+                              onPressed: _clearSearch,
+                              icon: const Icon(Icons.close),
+                            ),
+                          IconButton(
+                            tooltip: 'Search',
+                            onPressed: _client == null
+                                ? null
+                                : () => _submit(_search.text),
+                            icon: const Icon(Icons.arrow_forward),
+                          ),
+                        ],
                       ),
                     ),
                   ),
@@ -449,8 +576,7 @@ class _HomeState extends State<_Home> {
                       child: Row(
                         children: [
                           for (final entry in sections)
-                            if (entry.subsection!.pathSegments.lastOrNull !=
-                                'new')
+                            if (!_isRecent(entry.subsection))
                               Padding(
                                 padding: const EdgeInsets.only(right: 8),
                                 child: ActionChip(
@@ -469,7 +595,7 @@ class _HomeState extends State<_Home> {
                   const SizedBox(height: 16),
                   Row(
                     children: [
-                      if (_path.isNotEmpty)
+                      if (_path.isNotEmpty || _query != null)
                         IconButton(
                           onPressed: _back,
                           tooltip: 'Back to previous shelf',
@@ -503,7 +629,7 @@ class _HomeState extends State<_Home> {
                       ),
                     ],
                   ),
-                  if (books.isNotEmpty)
+                  if (books.isNotEmpty) ...[
                     Wrap(
                       spacing: 8,
                       children: [
@@ -544,6 +670,11 @@ class _HomeState extends State<_Home> {
                         ),
                       ],
                     ),
+                    Text(
+                      'Sort and format filter apply to loaded pages.',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -561,9 +692,20 @@ class _HomeState extends State<_Home> {
                 icon: Icons.cloud_off_outlined,
                 title: 'Library unavailable',
                 subtitle: _error!,
-                action: OutlinedButton(
-                  onPressed: () => _open(_active),
-                  child: const Text('Try again'),
+                action: Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  alignment: WrapAlignment.center,
+                  children: [
+                    OutlinedButton(
+                      onPressed: () => _open(_active),
+                      child: const Text('Try again'),
+                    ),
+                    TextButton(
+                      onPressed: _switching ? null : _setup,
+                      child: const Text('Server settings'),
+                    ),
+                  ],
                 ),
               ),
             )
@@ -623,14 +765,8 @@ class _HomeState extends State<_Home> {
                   );
                 },
               ),
-            if (visible.isEmpty && navigation.isEmpty)
-              const SliverToBoxAdapter(
-                child: _Empty(
-                  icon: Icons.search_off,
-                  title: 'No books found',
-                  subtitle: 'Try a different search, shelf, or format.',
-                ),
-              ),
+            if (visible.isEmpty && (navigation.isEmpty || books.isNotEmpty))
+              SliverToBoxAdapter(child: _emptyCatalog(books.isNotEmpty)),
             if (_feed?.next != null)
               SliverToBoxAdapter(
                 child: Center(
@@ -638,7 +774,7 @@ class _HomeState extends State<_Home> {
                     padding: const EdgeInsets.all(16),
                     child: OutlinedButton(
                       onPressed: _more ? null : _next,
-                      child: Text(_more ? 'Loading…' : 'Load more books'),
+                      child: Text(_more ? 'Loading…' : 'Load more'),
                     ),
                   ),
                 ),
@@ -647,6 +783,46 @@ class _HomeState extends State<_Home> {
           const SliverToBoxAdapter(child: SizedBox(height: 24)),
         ],
       ),
+    );
+  }
+
+  bool _isRecent(Uri? uri) =>
+      uri?.pathSegments.where((part) => part.isNotEmpty).lastOrNull == 'new';
+
+  Widget _emptyCatalog(bool hasBooks) {
+    if (hasBooks && _format != null) {
+      return _Empty(
+        icon: Icons.filter_list_off,
+        title: 'No $_format books on the loaded pages',
+        subtitle: 'Clear the format filter to show all loaded books.',
+        action: OutlinedButton(
+          onPressed: () => setState(() => _format = null),
+          child: const Text('Clear filter'),
+        ),
+      );
+    }
+    if (_query != null) {
+      return _Empty(
+        icon: Icons.search_off,
+        title: 'No search matches',
+        subtitle: 'Try another title, author, or keyword.',
+        action: OutlinedButton(
+          onPressed: _clearSearch,
+          child: const Text('Clear search'),
+        ),
+      );
+    }
+    if (_path.isNotEmpty) {
+      return const _Empty(
+        icon: Icons.folder_open,
+        title: 'This shelf is empty',
+        subtitle: 'Go back or choose another shelf to keep browsing.',
+      );
+    }
+    return const _Empty(
+      icon: Icons.auto_stories_outlined,
+      title: 'Your library is empty',
+      subtitle: 'Add books in Calibre-Web, then refresh the library.',
     );
   }
 
@@ -757,18 +933,33 @@ class _HomeState extends State<_Home> {
   );
 }
 
+Future<void> _saveSettings(ServerSettings settings) async {
+  try {
+    await _settings.write(settings);
+  } catch (_) {
+    throw const CalibreException(
+      'Could not save credentials. Unlock or enable your system keychain and try again.',
+    );
+  }
+}
+
 class _Setup extends StatefulWidget {
-  const _Setup({this.initial});
+  const _Setup({this.initial, required this.createClient});
   final ServerSettings? initial;
+  final CalibreClient Function(ServerSettings) createClient;
 
   @override
   State<_Setup> createState() => _SetupState();
 }
 
 class _SetupState extends State<_Setup> {
-  late final _url = TextEditingController(
-    text: widget.initial?.base.toString() ?? 'http://192.168.6.150:8083',
+  late final _lan = TextEditingController(
+    text: widget.initial?.lan.toString() ?? 'http://192.168.6.150:8083',
   );
+  late final _tailscale = TextEditingController(
+    text: widget.initial?.tailscale?.toString(),
+  );
+  late var _route = widget.initial?.route ?? ServerRoute.lan;
   late final _user = TextEditingController(text: widget.initial?.username);
   late final _password = TextEditingController(text: widget.initial?.password);
   bool _busy = false;
@@ -783,21 +974,22 @@ class _SetupState extends State<_Setup> {
     });
     CalibreClient? client;
     try {
-      final settings = ServerSettings(
-        _url.text,
-        _user.text.trim(),
-        _password.text,
-      );
-      client = CalibreClient(settings);
-      final root = await client.feed(client.catalog);
-      if (!mounted) return;
-      try {
-        await _settings.write(settings);
-      } catch (_) {
-        throw const CalibreException(
-          'Could not save credentials. Unlock or enable your system keychain and try again.',
+      if (_route == ServerRoute.tailscale && _tailscale.text.trim().isEmpty) {
+        throw const FormatException(
+          'Enter a Tailscale server URL or connect over LAN.',
         );
       }
+      final settings = ServerSettings(
+        _lan.text,
+        _user.text.trim(),
+        _password.text,
+        tailscaleUrl: _tailscale.text,
+        route: _route,
+      ).keepingLibraryOf(widget.initial);
+      client = widget.createClient(settings);
+      final root = await client.feed(client.catalog);
+      if (!mounted) return;
+      await _saveSettings(settings);
       if (!mounted) return;
       Navigator.pop(context, (client, root));
       client = null;
@@ -815,7 +1007,8 @@ class _SetupState extends State<_Setup> {
 
   @override
   void dispose() {
-    _url.dispose();
+    _lan.dispose();
+    _tailscale.dispose();
     _user.dispose();
     _password.dispose();
     super.dispose();
@@ -838,14 +1031,43 @@ class _SetupState extends State<_Setup> {
               ),
               const SizedBox(height: 20),
               const Text(
-                'Enter the address you use to open Calibre-Web at home or over Tailscale. If the server allows anonymous access, leave the login blank.',
+                'Save the home network address and, optionally, a Tailscale address for the same Calibre-Web library. Both use the same login; leave it blank if the server allows anonymous access.',
               ),
               const SizedBox(height: 20),
               TextField(
-                controller: _url,
+                controller: _lan,
                 enabled: !_busy,
                 keyboardType: TextInputType.url,
-                decoration: const InputDecoration(labelText: 'Server URL'),
+                decoration: const InputDecoration(labelText: 'LAN server URL'),
+              ),
+              const SizedBox(height: 14),
+              TextField(
+                controller: _tailscale,
+                enabled: !_busy,
+                keyboardType: TextInputType.url,
+                decoration: const InputDecoration(
+                  labelText: 'Tailscale server URL (optional)',
+                  hintText: 'http://your-server.tailnet.ts.net:8083',
+                ),
+              ),
+              const SizedBox(height: 14),
+              Text(
+                'Connect using',
+                style: Theme.of(context).textTheme.labelLarge,
+              ),
+              const SizedBox(height: 6),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: SegmentedButton<ServerRoute>(
+                  segments: [
+                    for (final route in ServerRoute.values)
+                      ButtonSegment(value: route, label: Text(route.label)),
+                  ],
+                  selected: {_route},
+                  onSelectionChanged: _busy
+                      ? null
+                      : (routes) => setState(() => _route = routes.single),
+                ),
               ),
               const SizedBox(height: 14),
               TextField(
