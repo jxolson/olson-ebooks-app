@@ -44,7 +44,12 @@ class CatalogFeed {
   final Uri? next;
 
   factory CatalogFeed.parse(String body, Uri url) {
-    final root = XmlDocument.parse(body).rootElement;
+    final XmlElement root;
+    try {
+      root = XmlDocument.parse(body).rootElement;
+    } on XmlException {
+      throw const FormatException('Not an OPDS feed.');
+    }
     if (root.localName != 'feed') {
       throw const FormatException('Not an OPDS feed.');
     }

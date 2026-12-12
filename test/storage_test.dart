@@ -1,6 +1,8 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:olson_ebooks/calibre.dart';
 import 'package:olson_ebooks/opds.dart';
@@ -89,6 +91,62 @@ void main() {
       throwsA(isA<FileSystemException>()),
     );
   });
+
+  test(
+    'migrates one saved server and keeps its downloads on both routes',
+    () async {
+      const lan = 'http://127.0.0.1:8083';
+      const tailscale = 'http://127.0.0.1:8084';
+      FlutterSecureStorage.setMockInitialValues({
+        'olson.server.v1': jsonEncode({
+          'url': '$lan/',
+          'username': 'reader',
+          'password': 'test password',
+        }),
+      });
+      const store = SettingsStore();
+      final previous = (await store.read())!;
+      expect(previous.lan.toString(), '$lan/');
+      expect(previous.route, ServerRoute.lan);
+      expect(previous.tailscale, isNull);
+
+      final lanClient = _Client(previous);
+      addTearDown(lanClient.close);
+      const library = OfflineLibrary();
+      const entry = CatalogEntry(id: '7', title: 'A Book');
+      BookFormat epub(String base) =>
+          BookFormat('EPUB', 'application/epub+zip', Uri.parse('$base/book'));
+      final original = await library.download(lanClient, entry, epub(lan));
+      await original.writeProgress({'offset': 0.5});
+
+      final switched = ServerSettings(
+        lan,
+        previous.username,
+        previous.password,
+        tailscaleUrl: tailscale,
+      ).keepingLibraryOf(previous).withRoute(ServerRoute.tailscale);
+      await store.write(switched);
+      final restored = (await store.read())!;
+      expect(restored.base.toString(), '$tailscale/');
+      expect(restored.lan, previous.lan);
+      expect(restored.password, previous.password);
+      final tailscaleClient = _Client(restored);
+      addTearDown(tailscaleClient.close);
+      final found = await library.find(tailscaleClient, entry, epub(tailscale));
+      expect(found?.file.path, original.file.path);
+      expect(await found!.readProgress(), {'offset': 0.5});
+      expect(
+        (await library.download(
+          tailscaleClient,
+          entry,
+          epub(tailscale),
+        )).file.path,
+        original.file.path,
+      );
+      expect(tailscaleClient.downloads, 0);
+      expect(await library.list(), hasLength(1));
+    },
+  );
 
   test(
     'find and download reuse an offline book after a title change',

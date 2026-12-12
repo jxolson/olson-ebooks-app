@@ -1,0 +1,154 @@
+name: TestFlight
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  testflight:
+    runs-on: macos-26
+    environment: testflight
+    timeout-minutes: 45
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Require release tag to be on main
+        if: github.ref_type == 'tag'
+        run: |
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo '::error::TestFlight release tags must point to a commit on main'
+            exit 1
+          fi
+
+      - name: Validate release configuration
+        env:
+          IOS_BUNDLE_ID: ${{ vars.IOS_BUNDLE_ID }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          CERTIFICATE: ${{ secrets.IOS_DISTRIBUTION_CERTIFICATE_BASE64 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.IOS_DISTRIBUTION_CERTIFICATE_PASSWORD }}
+          PROFILE: ${{ secrets.IOS_APP_STORE_PROFILE_BASE64 }}
+          KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
+        run: |
+          if [[ "$IOS_BUNDLE_ID" != org.olsonbooks.olsonEbooks ]]; then
+            echo '::error::Set the IOS_BUNDLE_ID testflight variable to org.olsonbooks.olsonEbooks'
+            exit 1
+          fi
+          : "${APPLE_TEAM_ID:?Set the APPLE_TEAM_ID testflight environment variable}"
+          : "${CERTIFICATE:?Set the IOS_DISTRIBUTION_CERTIFICATE_BASE64 secret}"
+          : "${CERTIFICATE_PASSWORD:?Set the IOS_DISTRIBUTION_CERTIFICATE_PASSWORD secret}"
+          : "${PROFILE:?Set the IOS_APP_STORE_PROFILE_BASE64 secret}"
+          : "${KEY_ID:?Set the APP_STORE_CONNECT_KEY_ID secret}"
+          : "${ISSUER_ID:?Set the APP_STORE_CONNECT_ISSUER_ID secret}"
+          : "${PRIVATE_KEY:?Set the APP_STORE_CONNECT_PRIVATE_KEY secret}"
+
+          if [[ "$GITHUB_REF_TYPE" == tag && ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo '::error::Version tags must be in the form v1.0 or v1.0.0'
+            exit 1
+          fi
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.44.3'
+          cache: true
+      - run: flutter pub get --enforce-lockfile
+
+      - name: Install signing assets
+        env:
+          CERTIFICATE: ${{ secrets.IOS_DISTRIBUTION_CERTIFICATE_BASE64 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.IOS_DISTRIBUTION_CERTIFICATE_PASSWORD }}
+          PROFILE: ${{ secrets.IOS_APP_STORE_PROFILE_BASE64 }}
+        run: |
+          umask 077
+          certificate_path="$RUNNER_TEMP/distribution.p12"
+          profile_path="$RUNNER_TEMP/app-store.mobileprovision"
+          keychain_path="$RUNNER_TEMP/testflight.keychain-db"
+          keychain_password="$(openssl rand -hex 32)"
+          printf '%s' "$CERTIFICATE" | base64 -D > "$certificate_path"
+          printf '%s' "$PROFILE" | base64 -D > "$profile_path"
+
+          security create-keychain -p "$keychain_password" "$keychain_path"
+          security set-keychain-settings -lut 3600 "$keychain_path"
+          security unlock-keychain -p "$keychain_password" "$keychain_path"
+          security import "$certificate_path" -k "$keychain_path" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain_path" >/dev/null
+          security list-keychains -d user -s "$keychain_path"
+          rm "$certificate_path"
+
+          security cms -D -i "$profile_path" -o "$RUNNER_TEMP/profile.plist"
+          profile_uuid="$(/usr/libexec/PlistBuddy -c 'Print UUID' "$RUNNER_TEMP/profile.plist")"
+          profiles_dir="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
+          mkdir -p "$profiles_dir"
+          mv "$profile_path" "$profiles_dir/$profile_uuid.mobileprovision"
+          echo "PROFILE_UUID=$profile_uuid" >> "$GITHUB_ENV"
+
+      - name: Archive iPhone and iPad app
+        env:
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+        run: |
+          version=()
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            version=("--build-name=${GITHUB_REF_NAME#v}")
+          fi
+          flutter build ios --release --config-only --no-codesign --no-pub \
+            "--build-number=$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT" "${version[@]}"
+
+          printf '%s\n' \
+            'CODE_SIGN_STYLE = Manual' \
+            'CODE_SIGN_IDENTITY[sdk=iphoneos*] = Apple Distribution' \
+            "DEVELOPMENT_TEAM = $APPLE_TEAM_ID" \
+            "PROVISIONING_PROFILE_SPECIFIER = $PROFILE_UUID" \
+            > ios/Flutter/ephemeral/TestFlight.xcconfig
+
+          xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner \
+            -destination 'generic/platform=iOS' -configuration Release \
+            -archivePath "$RUNNER_TEMP/Runner.xcarchive" archive
+
+      - name: Export App Store IPA
+        env:
+          IOS_BUNDLE_ID: ${{ vars.IOS_BUNDLE_ID }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import plistlib
+          from pathlib import Path
+
+          options = {
+              "method": "app-store-connect",
+              "destination": "export",
+              "signingStyle": "manual",
+              "signingCertificate": "Apple Distribution",
+              "teamID": os.environ["APPLE_TEAM_ID"],
+              "provisioningProfiles": {os.environ["IOS_BUNDLE_ID"]: os.environ["PROFILE_UUID"]},
+              "manageAppVersionAndBuildNumber": False,
+          }
+          (Path(os.environ["RUNNER_TEMP"]) / "ExportOptions.plist").write_bytes(plistlib.dumps(options))
+          PY
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/Runner.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" -exportPath "$RUNNER_TEMP/export"
+
+      - name: Upload to TestFlight
+        env:
+          KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
+        run: |
+          umask 077
+          export API_PRIVATE_KEYS_DIR="$RUNNER_TEMP/app-store-keys"
+          mkdir -p "$API_PRIVATE_KEYS_DIR"
+          trap 'rm -f "$API_PRIVATE_KEYS_DIR/AuthKey_$KEY_ID.p8"' EXIT
+          printf '%s\n' "$PRIVATE_KEY" > "$API_PRIVATE_KEYS_DIR/AuthKey_$KEY_ID.p8"
+          xcrun altool --upload-app -f "$RUNNER_TEMP/export/Runner.ipa" -t ios \
+            --api-key "$KEY_ID" --api-issuer "$ISSUER_ID"

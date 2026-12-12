@@ -22,16 +22,26 @@ class SettingsStore {
     if (value == null) return null;
     final data = jsonDecode(value) as Map<String, dynamic>;
     return ServerSettings(
-      data['url'] as String,
+      (data['lan'] ?? data['url']) as String,
       data['username'] as String,
       data['password'] as String,
+      tailscaleUrl: data['tailscale'] as String?,
+      route: data['route'] == ServerRoute.tailscale.name
+          ? ServerRoute.tailscale
+          : ServerRoute.lan,
+      libraryId: data['libraryId'] == null
+          ? null
+          : Uri.parse(data['libraryId'] as String),
     );
   }
 
   Future<void> write(ServerSettings settings) => _storage.write(
     key: _key,
     value: jsonEncode({
-      'url': settings.base.toString(),
+      'lan': settings.lan.toString(),
+      'tailscale': settings.tailscale?.toString(),
+      'route': settings.route.name,
+      'libraryId': settings.libraryId.toString(),
       'username': settings.username,
       'password': settings.password,
     }),
@@ -132,8 +142,12 @@ class OfflineLibrary {
     CatalogEntry entry,
     BookFormat format,
   ) async {
-    final book = await _book(client, entry, format);
-    return _findFile(book);
+    final settings = client.settings;
+    for (final id in {settings.libraryId, settings.lan, ?settings.tailscale}) {
+      final book = await _book(settings, id, entry, format);
+      if (await _findFile(book) case final existing?) return existing;
+    }
+    return null;
   }
 
   Future<LocalBook?> _findFile(LocalBook book) async {
@@ -163,15 +177,16 @@ class OfflineLibrary {
   }
 
   Future<LocalBook> _book(
-    CalibreClient client,
+    ServerSettings settings,
+    Uri libraryId,
     CatalogEntry entry,
     BookFormat format,
   ) async {
     final key = sha256.convert(
       utf8.encode(
         jsonEncode([
-          client.settings.base.toString(),
-          client.settings.username,
+          libraryId.toString(),
+          settings.username,
           entry.id,
           format.name,
         ]),
@@ -195,8 +210,9 @@ class OfflineLibrary {
     CatalogEntry entry,
     BookFormat format,
   ) async {
-    final book = await _book(client, entry, format);
-    if (await _findFile(book) case final existing?) return existing;
+    if (await find(client, entry, format) case final existing?) return existing;
+    final settings = client.settings;
+    final book = await _book(settings, settings.libraryId, entry, format);
     await book.folder.create(recursive: true);
     final partial = File('${book.file.path}.partial');
     try {
