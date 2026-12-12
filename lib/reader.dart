@@ -40,6 +40,7 @@ class _BookReaderState extends State<BookReader> {
   var _page = 1;
   var _initialPage = 1;
   var _totalPages = 0;
+  double? _pdfResizeTop;
   var _font = 20.0;
   var _paper = _Paper.light;
   var _fraction = 0.0;
@@ -56,6 +57,7 @@ class _BookReaderState extends State<BookReader> {
     super.initState();
     _loading = _load();
     _scroll.addListener(_scrolled);
+    if (!_isEpub) _pdf.addListener(_pdfMoved);
   }
 
   Future<void> _load() async {
@@ -118,12 +120,32 @@ class _BookReaderState extends State<BookReader> {
 
   @override
   void dispose() {
+    _pdf.removeListener(_pdfMoved);
     if (_pending?.isActive ?? false) {
       _pending!.cancel();
       _save();
     }
     _scroll.dispose();
     super.dispose();
+  }
+
+  void _pdfMoved() {
+    final resizeTop = _pdfResizeTop;
+    if (resizeTop == null || (_pdf.visibleRect.top - resizeTop).abs() < 0.01) {
+      return;
+    }
+    _pdfResizeTop = null;
+    scheduleMicrotask(() {
+      if (mounted && _pdf.isReady) _pdfPageChanged(_pdf.pageNumber);
+    });
+  }
+
+  void _pdfPageChanged(int? page) {
+    if (!mounted || page == null || page == _page || _pdfResizeTop != null) {
+      return;
+    }
+    setState(() => _page = page);
+    _queueSave();
   }
 
   void _jump(int section, [String? anchor]) {
@@ -397,6 +419,7 @@ class _BookReaderState extends State<BookReader> {
                   zoom: size.width / width,
                 ),
               );
+              _pdfResizeTop = controller.visibleRect.top;
             },
             onViewerReady: (document, _) async {
               if (!mounted) return;
@@ -408,11 +431,7 @@ class _BookReaderState extends State<BookReader> {
                 // A missing outline doesn't prevent reading the PDF.
               }
             },
-            onPageChanged: (page) {
-              if (!mounted || page == null) return;
-              setState(() => _page = page);
-              _queueSave();
-            },
+            onPageChanged: _pdfPageChanged,
             errorBannerBuilder: (_, _, _, _) =>
                 const Center(child: Text('This PDF could not be opened.')),
           ),

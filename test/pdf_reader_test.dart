@@ -54,6 +54,25 @@ void main() {
         final controller = tester.widget<PdfViewer>(viewer).controller!;
         expect(controller.isReady, isTrue);
         if (!resume) {
+          final firstPage = controller.layout.pageLayouts.first;
+          await controller.goToPosition(
+            documentOffset: Offset(0, firstPage.bottom - 260),
+          );
+          await tester.pumpAndSettle();
+          expect(controller.pageNumber, 1);
+          await tester.binding.setSurfaceSize(const Size(420, 760));
+          await tester.pumpAndSettle();
+          expect(controller.pageNumber, 2);
+          expect(find.text('1 / 2'), findsOneWidget);
+          await tester.binding.setSurfaceSize(const Size(2560, 1795));
+          await tester.pumpAndSettle();
+          await controller.goToPage(pageNumber: 1, duration: Duration.zero);
+          await controller.setZoom(
+            Offset.zero,
+            controller.coverScale,
+            duration: Duration.zero,
+          );
+          await tester.pumpAndSettle();
           await tester.tap(next);
           await tester.pumpAndSettle();
         }
