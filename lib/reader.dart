@@ -381,6 +381,8 @@ class _BookReaderState extends State<BookReader> {
           controller: _pdf,
           initialPageNumber: _initialPage,
           params: PdfViewerParams(
+            pageAnchor: PdfPageAnchor.topCenter,
+            pageAnchorEnd: PdfPageAnchor.topCenter,
             onViewerReady: (document, _) async {
               if (!mounted) return;
               setState(() => _totalPages = document.pages.length);
