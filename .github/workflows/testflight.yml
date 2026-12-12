@@ -19,7 +19,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: Require release tag to be on main
+        if: github.ref_type == 'tag'
+        run: |
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo '::error::TestFlight release tags must point to a commit on main'
+            exit 1
+          fi
 
       - name: Validate release configuration
         env:

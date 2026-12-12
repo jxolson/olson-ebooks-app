@@ -22,7 +22,7 @@
 
 ## Upload a build
 
-After the workflow is merged, open [Actions → TestFlight](https://github.com/jxolson/olson-ebooks-app/actions/workflows/testflight.yml), select **Run workflow** on `main`, and approve the pending deployment if you enabled required reviewers. Manual runs use the marketing version from `pubspec.yaml`; pushing a version tag such as `v1.0` or `v1.0.0` uploads the tagged commit with that marketing version. The build number is the workflow run number and attempt (for example, `12.2`), so reruns get distinct build numbers. If that marketing version already has uploads with higher build numbers, use a new marketing version.
+After the workflow is merged, open [Actions → TestFlight](https://github.com/jxolson/olson-ebooks-app/actions/workflows/testflight.yml), select **Run workflow** on `main`, and approve the pending deployment if you enabled required reviewers. Manual runs use the marketing version from `pubspec.yaml`; pushing a version tag such as `v1.0` or `v1.0.0` uploads the tagged commit with that marketing version. Tag a commit already on `main`; the workflow rejects release tags outside its history. The build number is the workflow run number and attempt (for example, `12.2`), so reruns get distinct build numbers. If that marketing version already has uploads with higher build numbers, use a new marketing version.
 
 Once the upload succeeds, wait for Apple to process the build in **Apps → Olson EBooks → TestFlight → iOS**. Resolve any prompts there (such as export compliance) before assigning the build to a tester group. Uploading to TestFlight does not release the app on the App Store.
 
