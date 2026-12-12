@@ -2419,7 +2419,9 @@ String _normalizeWhitespace(String input) =>
 String _injectHighlights(String markup, List<ReaderHighlight> highlights) {
   if (highlights.isEmpty) return markup;
   final fragment = html.parseFragment(markup);
-  for (final hl in highlights) {
+  final ordered = List.of(highlights)
+    ..sort((a, b) => a.createdAt.compareTo(b.createdAt));
+  for (final hl in ordered) {
     final needle = _normalizeWhitespace(hl.text);
     if (needle.isEmpty) continue;
     _wrapHighlightInDom(fragment, needle, hl);
@@ -2429,18 +2431,21 @@ String _injectHighlights(String markup, List<ReaderHighlight> highlights) {
 
 void _wrapHighlightInDom(dom.Node root, String needle, ReaderHighlight hl) {
   final textNodes = <dom.Text>[];
-  void collect(dom.Node node) {
-    if (node is dom.Element && node.localName == 'mark') return;
+  final nodeInMark = <bool>[];
+  void collect(dom.Node node, bool insideMark) {
+    final nextInsideMark =
+        insideMark || (node is dom.Element && node.localName == 'mark');
     if (node is dom.Text) {
       textNodes.add(node);
+      nodeInMark.add(nextInsideMark);
       return;
     }
     for (final child in node.nodes) {
-      collect(child);
+      collect(child, nextInsideMark);
     }
   }
 
-  collect(root);
+  collect(root, false);
   if (textNodes.isEmpty) return;
 
   final buffer = StringBuffer();
@@ -2484,6 +2489,7 @@ void _wrapHighlightInDom(dom.Node root, String needle, ReaderHighlight hl) {
   final lastNodeIdx = nodeForChar[matchEnd];
 
   for (var n = lastNodeIdx; n >= firstNodeIdx; n--) {
+    if (nodeInMark[n]) continue;
     final textNode = textNodes[n];
     final parent = textNode.parentNode;
     if (parent == null) continue;
@@ -2498,17 +2504,19 @@ void _wrapHighlightInDom(dom.Node root, String needle, ReaderHighlight hl) {
 
     final replacement = <dom.Node>[];
     if (before.isNotEmpty) replacement.add(dom.Text(before));
-    if (n == firstNodeIdx) {
-      replacement.add(
-        dom.Element.tag('span')..attributes['id'] = 'hl-${hl.id}',
-      );
-    }
     final mark = dom.Element.tag('mark')
       ..attributes['data-hl'] = hl.id
       ..attributes['data-color'] = hl.color
       ..attributes['data-has-note'] = hl.note.isNotEmpty ? '1' : '0'
       ..append(dom.Text(middle));
-    replacement.add(mark);
+    if (n == firstNodeIdx) {
+      final anchor = dom.Element.tag('span')
+        ..attributes['id'] = 'hl-${hl.id}'
+        ..append(mark);
+      replacement.add(anchor);
+    } else {
+      replacement.add(mark);
+    }
     if (after.isNotEmpty) replacement.add(dom.Text(after));
 
     final insertIndex = parent.nodes.indexOf(textNode);
