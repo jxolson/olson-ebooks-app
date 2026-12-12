@@ -131,8 +131,15 @@ void main() {
       findsOneWidget,
     );
 
-    await _flushIo(tester);
-    final annotations = await tester.runAsync(book.readAnnotations);
+    ReaderAnnotations? annotations;
+    for (var i = 0; i < 100; i++) {
+      annotations = await tester.runAsync(book.readAnnotations);
+      if (annotations != null && annotations.bookmarks.isNotEmpty) break;
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+      await tester.pump();
+    }
     expect(annotations?.bookmarks, hasLength(1));
   });
 
