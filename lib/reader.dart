@@ -3,6 +3,7 @@ import 'package:epub_plus/epub_plus.dart' hide Image;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_html/flutter_html.dart';
+import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart' as html;
 import 'package:pdfrx/pdfrx.dart';
 
@@ -497,6 +498,19 @@ Future<_EpubContents> _parseEpub(Uint8List bytes) async {
     final doc = html.parse(file.content);
     final body = doc.body;
     if (body == null) continue;
+    for (final svg in body.querySelectorAll('svg')) {
+      final images = svg.querySelectorAll('image');
+      if (images.length != 1) continue;
+      final image = images.single;
+      final source =
+          image.attributes['href'] ??
+          image.attributes.entries
+              .where((attr) => attr.key.toString().endsWith('href'))
+              .firstOrNull
+              ?.value;
+      if (source == null) continue;
+      svg.replaceWith(dom.Element.tag('img')..attributes['src'] = source);
+    }
     for (final node in body.querySelectorAll(
       'script, style, link, iframe, object, embed, audio, video, source, form',
     )) {

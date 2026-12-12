@@ -91,7 +91,9 @@ class CalibreClient {
         'application',
         'x-www-form-urlencoded',
       );
-      request.write(Uri(queryParameters: form).query);
+      final encoded = utf8.encode(Uri(queryParameters: form).query);
+      request.contentLength = encoded.length;
+      request.add(encoded);
     }
     final response = await request.close().timeout(_timeout);
     if (cookies != null) {

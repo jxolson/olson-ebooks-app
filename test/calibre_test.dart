@@ -62,7 +62,8 @@ void main() {
         final form = Uri.splitQueryString(
           await utf8.decoder.bind(request).join(),
         );
-        if (cookie != 'pre' ||
+        if (request.contentLength <= 0 ||
+            cookie != 'pre' ||
             form['csrf_token'] != 'login-token' ||
             form['username'] != 'reader' ||
             form['password'] != 'test pass & +') {
