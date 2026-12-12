@@ -383,6 +383,21 @@ class _BookReaderState extends State<BookReader> {
           params: PdfViewerParams(
             pageAnchor: PdfPageAnchor.topCenter,
             pageAnchorEnd: PdfPageAnchor.topCenter,
+            onViewSizeChanged: (size, previous, controller) {
+              if (previous == null || !controller.isReady) return;
+              final width = controller.layout.documentSize.width;
+              final contentWidth = width * controller.currentZoom;
+              if (contentWidth <= size.width + 1 ||
+                  contentWidth > previous.width + 1) {
+                return;
+              }
+              unawaited(
+                controller.goToPosition(
+                  documentOffset: Offset(0, controller.visibleRect.top),
+                  zoom: size.width / width,
+                ),
+              );
+            },
             onViewerReady: (document, _) async {
               if (!mounted) return;
               setState(() => _totalPages = document.pages.length);

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -73,6 +74,7 @@ class _HomeState extends State<_Home> {
   String? _format;
   String? _error;
   int _request = 0;
+  bool _selectedTab = false;
   late Future<List<LocalBook>> _downloads;
 
   @override
@@ -87,7 +89,7 @@ class _HomeState extends State<_Home> {
       final settings = await _settings.read();
       if (!mounted) return;
       if (settings != null) {
-        await _connect(CalibreClient(settings));
+        await _connect(CalibreClient(settings), restoring: true);
       } else {
         setState(() => _loading = false);
       }
@@ -102,17 +104,21 @@ class _HomeState extends State<_Home> {
     }
   }
 
-  Future<void> _connect(CalibreClient client, [CatalogFeed? root]) async {
+  Future<void> _connect(
+    CalibreClient client, {
+    CatalogFeed? root,
+    bool restoring = false,
+  }) async {
     _client?.close();
     _client = client;
     _root = root;
     _covers.clear();
     _path.clear();
     _search.clear();
-    await _open(null);
+    await _open(null, restoring: restoring);
   }
 
-  Future<void> _open(Uri? url) async {
+  Future<void> _open(Uri? url, {bool restoring = false}) async {
     final client = _client;
     if (client == null) return;
     final request = ++_request;
@@ -146,8 +152,31 @@ class _HomeState extends State<_Home> {
         _error = _problem(error);
         _loading = false;
       });
+      if (restoring &&
+          (error is SocketException || error is TimeoutException)) {
+        await _showDownloadsIfAvailable(request);
+      }
     }
   }
+
+  Future<void> _showDownloadsIfAvailable(int request) async {
+    try {
+      final downloads = await _downloads;
+      if (mounted &&
+          request == _request &&
+          !_selectedTab &&
+          downloads.isNotEmpty) {
+        setState(() => _offlineTab = true);
+      }
+    } on Exception {
+      // Keep the catalog error and leave Downloads available for manual retry.
+    }
+  }
+
+  void _selectTab(int index) => setState(() {
+    _selectedTab = true;
+    _offlineTab = index == 1;
+  });
 
   Future<void> _next() async {
     final url = _feed?.next;
@@ -210,7 +239,7 @@ class _HomeState extends State<_Home> {
       return;
     }
     _offlineTab = false;
-    await _connect(result.$1, result.$2);
+    await _connect(result.$1, root: result.$2);
   }
 
   void _reloadDownloads() => setState(() => _downloads = _offline.list());
@@ -263,8 +292,7 @@ class _HomeState extends State<_Home> {
             ? null
             : NavigationBar(
                 selectedIndex: _offlineTab ? 1 : 0,
-                onDestinationSelected: (value) =>
-                    setState(() => _offlineTab = value == 1),
+                onDestinationSelected: _selectTab,
                 destinations: const [
                   NavigationDestination(
                     icon: Icon(Icons.local_library_outlined),
@@ -283,8 +311,7 @@ class _HomeState extends State<_Home> {
                 extended: constraints.maxWidth >= 1000,
                 backgroundColor: _paper,
                 selectedIndex: _offlineTab ? 1 : 0,
-                onDestinationSelected: (index) =>
-                    setState(() => _offlineTab = index == 1),
+                onDestinationSelected: _selectTab,
                 destinations: const [
                   NavigationRailDestination(
                     icon: Icon(Icons.local_library_outlined),

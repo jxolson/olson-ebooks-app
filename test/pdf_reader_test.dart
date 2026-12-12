@@ -65,6 +65,14 @@ void main() {
           top,
           closeTo(controller.params.margin * controller.currentZoom, 1),
         );
+        await tester.binding.setSurfaceSize(const Size(420, 760));
+        await tester.pumpAndSettle();
+        expect(controller.pageNumber, 2);
+        expect(controller.visibleRect.left, lessThanOrEqualTo(page.left + 1));
+        expect(
+          controller.visibleRect.right,
+          greaterThanOrEqualTo(page.right - 1),
+        );
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump(const Duration(milliseconds: 100));
       },

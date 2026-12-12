@@ -1,7 +1,14 @@
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:olson_ebooks/calibre.dart';
 import 'package:olson_ebooks/main.dart';
+import 'package:olson_ebooks/opds.dart';
+import 'package:olson_ebooks/storage.dart';
 
 void main() {
   testWidgets(
@@ -21,4 +28,75 @@ void main() {
       );
     },
   );
+
+  testWidgets('opens local downloads if the saved server is unreachable', (
+    tester,
+  ) async {
+    final settings = ServerSettings('http://127.0.0.1:8083', '', '');
+    const entry = CatalogEntry(id: 'fixture', title: 'Offline book');
+    final format = BookFormat(
+      'PDF',
+      'application/pdf',
+      settings.base.resolve('opds/download/1/pdf/'),
+    );
+    final support = Directory.systemTemp.createTempSync('olson-home-test-');
+    addTearDown(() => support.deleteSync(recursive: true));
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (_) async => support.path);
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    FlutterSecureStorage.setMockInitialValues({
+      'olson.server.v1': jsonEncode({
+        'url': settings.base.toString(),
+        'username': '',
+        'password': '',
+      }),
+    });
+
+    await HttpOverrides.runZoned(() async {
+      final client = _FixtureClient(settings);
+      addTearDown(client.close);
+      await tester.runAsync(() async {
+        await const OfflineLibrary().download(client, entry, format);
+        await tester.pumpWidget(const OlsonApp());
+        await tester.pumpAndSettle();
+        for (
+          var i = 0;
+          i < 100 && find.text(entry.title).evaluate().isEmpty;
+          i++
+        ) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+          await tester.pump();
+        }
+      });
+      expect(find.text('Available offline'), findsOneWidget);
+      expect(find.text(entry.title), findsOneWidget);
+
+      await tester.tap(find.text('Library'));
+      await tester.pumpAndSettle();
+      expect(find.text('Library unavailable'), findsOneWidget);
+    }, createHttpClient: (_) => _UnreachableHttpClient());
+  });
+}
+
+class _FixtureClient extends CalibreClient {
+  _FixtureClient(super.settings);
+
+  @override
+  Future<void> download(BookFormat format, File target) async {
+    await target.writeAsString('fixture');
+  }
+}
+
+class _UnreachableHttpClient extends Fake implements HttpClient {
+  @override
+  Duration? connectionTimeout;
+
+  @override
+  Future<HttpClientRequest> openUrl(String method, Uri url) async {
+    throw const SocketException('Connection refused');
+  }
+
+  @override
+  void close({bool force = false}) {}
 }
