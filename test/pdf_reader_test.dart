@@ -22,7 +22,12 @@ void main() {
     await pdfrxInitialize();
   });
 
-  for (final scenario in ['navigate', 'resume', 'mid-page resize']) {
+  for (final scenario in [
+    'navigate',
+    'resume',
+    'mid-page resize',
+    'resize at scroll limit',
+  ]) {
     final resume = scenario == 'resume';
     testWidgets('PDF navigation and resizing from a wide viewer ($scenario)', (
       tester,
@@ -54,22 +59,40 @@ void main() {
       }
       final controller = tester.widget<PdfViewer>(viewer).controller!;
       expect(controller.isReady, isTrue);
-      if (scenario == 'mid-page resize') {
+      final atScrollLimit = scenario == 'resize at scroll limit';
+      if (scenario == 'mid-page resize' || atScrollLimit) {
         final firstPage = controller.layout.pageLayouts.first;
         await controller.goToPosition(
           documentOffset: Offset(0, firstPage.bottom - 260),
         );
         await tester.pumpAndSettle();
         expect(controller.pageNumber, 1);
-        await tester.binding.setSurfaceSize(const Size(420, 760));
+        await tester.binding.setSurfaceSize(
+          Size(420, atScrollLimit ? 850 : 760),
+        );
         await tester.pumpAndSettle();
         expect(controller.pageNumber, 2);
         expect(find.text('1 / 2'), findsOneWidget);
+        final resizedTop = controller.visibleRect.top;
         await tester.tap(next);
         await tester.pumpAndSettle();
+        if (atScrollLimit) {
+          expect(controller.visibleRect.top, closeTo(resizedTop, 0.01));
+        }
         expect(find.text('2 / 2'), findsOneWidget);
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump(const Duration(milliseconds: 100));
+        if (atScrollLimit) {
+          final progress = await tester.runAsync(() async {
+            for (var i = 0; i < 100; i++) {
+              final progress = await book.readProgress();
+              if (progress['page'] == 2) return progress;
+              await Future<void>.delayed(const Duration(milliseconds: 10));
+            }
+            return book.readProgress();
+          });
+          expect(progress, {'page': 2});
+        }
         return;
       }
       if (!resume) {

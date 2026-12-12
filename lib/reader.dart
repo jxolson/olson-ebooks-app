@@ -149,6 +149,12 @@ class _BookReaderState extends State<BookReader> {
     _queueSave();
   }
 
+  Future<void> _goToPdfPage(int page) async {
+    await _pdf.goToPage(pageNumber: page);
+    _pdfResizeTop = null;
+    _pdfPageChanged(page);
+  }
+
   void _jump(int section, [String? anchor]) {
     _resuming = false;
     setState(() {
@@ -446,11 +452,9 @@ class _BookReaderState extends State<BookReader> {
       _readerBar(
         label: _totalPages == 0 ? 'PDF' : '$_page / $_totalPages',
         previous: _totalPages > 0 && _page > 1
-            ? () => _pdf.goToPage(pageNumber: _page - 1)
+            ? () => _goToPdfPage(_page - 1)
             : null,
-        next: _page < _totalPages
-            ? () => _pdf.goToPage(pageNumber: _page + 1)
-            : null,
+        next: _page < _totalPages ? () => _goToPdfPage(_page + 1) : null,
       ),
     ],
   );
