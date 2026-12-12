@@ -1428,12 +1428,6 @@ Future<void> _fileAction(
         if (context.mounted) {
           _notice(context, 'Sharing is unavailable on this device.');
         }
-      } finally {
-        try {
-          await copy.parent.delete(recursive: true);
-        } on FileSystemException catch (_) {
-          // A subsequent share will retry cleanup.
-        }
       }
     } else {
       final target = await getSaveLocation(suggestedName: book.filename);
