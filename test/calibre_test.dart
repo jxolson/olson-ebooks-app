@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -43,6 +44,9 @@ void main() {
         } else if (path == '/books/opds/redirect') {
           response.redirect(Uri.parse('https://outside.example/other'));
           return;
+        } else if (path == '/books/opds/login-page') {
+          response.headers.contentType = ContentType.html;
+          response.write('<!doctype html><html><input type="password">');
         } else if (path == epub.url.path) {
           response.headers.contentType = ContentType('application', 'epub+zip');
           response.add([4, 2]);
@@ -142,6 +146,67 @@ void main() {
         throwsA(isA<CalibreException>()),
       );
       expect(events, ['GET /books/opds/redirect']);
+    },
+  );
+
+  test(
+    'distinguishes an authentication error from a non-OPDS response',
+    () async {
+      final anonymous = CalibreClient(ServerSettings('$origin/books', '', ''));
+      addTearDown(anonymous.close);
+      await expectLater(
+        anonymous.feed(anonymous.catalog),
+        throwsA(
+          isA<CalibreException>().having(
+            (error) => error.message,
+            'message',
+            contains('Sign-in failed'),
+          ),
+        ),
+      );
+      await expectLater(
+        client.feed(client.catalog.resolve('opds/login-page')),
+        throwsA(
+          isA<CalibreException>().having(
+            (error) => error.message,
+            'message',
+            contains('did not return an OPDS catalog'),
+          ),
+        ),
+      );
+    },
+  );
+
+  test(
+    'response timeout closes the stalled connection and allows retry',
+    () async {
+      final slowServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => slowServer.close(force: true));
+      final disconnected = Completer<void>();
+      Socket? stalled;
+      addTearDown(() => stalled?.destroy());
+      slowServer.listen((request) async {
+        if (request.uri.path == '/opds/slow') {
+          stalled = await request.response.detachSocket(writeHeaders: false);
+          stalled!.listen((_) {}, onDone: disconnected.complete);
+        } else {
+          request.response.write('<feed><title>Recovered</title></feed>');
+          await request.response.close();
+        }
+      });
+      final slowClient = CalibreClient(
+        ServerSettings('http://127.0.0.1:${slowServer.port}', '', ''),
+        requestTimeout: const Duration(milliseconds: 500),
+      );
+      addTearDown(slowClient.close);
+
+      await expectLater(
+        slowClient.feed(slowClient.catalog.resolve('opds/slow')),
+        throwsA(isA<TimeoutException>()),
+      );
+      expect(stalled, isNotNull);
+      await disconnected.future.timeout(const Duration(seconds: 2));
+      expect((await slowClient.feed(slowClient.catalog)).title, 'Recovered');
     },
   );
 
