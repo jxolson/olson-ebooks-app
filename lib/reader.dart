@@ -36,7 +36,7 @@ class _BookReaderState extends State<BookReader> {
   late final Future<void> _loading;
   late _EpubContents _epub;
   var _section = 0;
-  Key _htmlKey = UniqueKey();
+  var _htmlKey = GlobalKey();
   var _page = 1;
   var _initialPage = 1;
   var _totalPages = 0;
@@ -128,7 +128,7 @@ class _BookReaderState extends State<BookReader> {
   void _jump(int section, [String? anchor]) {
     setState(() {
       _section = section;
-      _htmlKey = UniqueKey();
+      _htmlKey = GlobalKey();
       _fraction = 0;
     });
     _restoreScroll();
@@ -302,7 +302,8 @@ class _BookReaderState extends State<BookReader> {
                   child: ConstrainedBox(
                     constraints: const BoxConstraints(maxWidth: 700),
                     child: Html(
-                      key: _htmlKey,
+                      key: ObjectKey(_htmlKey),
+                      anchorKey: _htmlKey,
                       data: item.markup,
                       style: {
                         'body': Style(

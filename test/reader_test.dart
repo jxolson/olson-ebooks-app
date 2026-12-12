@@ -8,6 +8,20 @@ import 'package:olson_ebooks/reader.dart';
 import 'package:olson_ebooks/storage.dart';
 
 void main() {
+  testWidgets('TOC scrolls to a heading within its section', (tester) async {
+    await openBook(
+      tester,
+      body: '${filler(20)}<h2 id="heading">Target</h2>${filler(20)}',
+    );
+    final target = find.text('Target');
+    expect(tester.getTopLeft(target).dy, greaterThan(600));
+    await tester.tap(find.byTooltip('Table of contents'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Named heading'));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(target).dy, inInclusiveRange(50, 150));
+  });
+
   testWidgets('opens an EPUB with escaped manifest and TOC chapter paths', (
     tester,
   ) async {
@@ -18,6 +32,8 @@ void main() {
     expect(find.text('Named heading'), findsOneWidget);
   });
 }
+
+String filler(int count) => List.filled(count, '<p>Paragraph</p>').join();
 
 Future<void> openBook(
   WidgetTester tester, {
