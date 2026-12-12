@@ -8,6 +8,30 @@ import 'package:olson_ebooks/reader.dart';
 import 'package:olson_ebooks/storage.dart';
 
 void main() {
+  testWidgets(
+    'keeps saved progress across extent changes until user scrolling',
+    (tester) async {
+      await openBook(tester, body: filler(60), progress: {'offset': 0.6});
+      final view = find.byType(SingleChildScrollView).first;
+      final scroll = tester.widget<SingleChildScrollView>(view).controller!;
+      double savedOffset() => 0.6 * scroll.position.maxScrollExtent;
+
+      expect(scroll.offset, closeTo(savedOffset(), 1));
+      await tester.binding.setSurfaceSize(const Size(800, 400));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpAndSettle();
+      expect(scroll.offset, closeTo(savedOffset(), 1));
+
+      await tester.drag(view, const Offset(0, -100));
+      await tester.pumpAndSettle();
+      final userOffset = scroll.offset;
+      expect(userOffset, greaterThan(savedOffset()));
+      await tester.binding.setSurfaceSize(const Size(800, 500));
+      await tester.pumpAndSettle();
+      expect(scroll.offset, closeTo(userOffset, 1));
+    },
+  );
+
   testWidgets('resolves escaped image filenames', (tester) async {
     await openBook(
       tester,
@@ -89,8 +113,9 @@ Future<void> openBook(
   }
   extras.forEach(add);
   book.file.writeAsBytesSync(ZipEncoder().encode(archive));
-  if (progress != null)
+  if (progress != null) {
     await tester.runAsync(() => book.writeProgress(progress));
+  }
   await tester.pumpWidget(MaterialApp(home: BookReader(book: book)));
   for (
     var i = 0;

@@ -43,7 +43,8 @@ class _BookReaderState extends State<BookReader> {
   var _font = 20.0;
   var _paper = _Paper.light;
   var _fraction = 0.0;
-  var _restoring = true;
+  var _restoring = false;
+  var _resuming = true;
   Timer? _pending;
   Future<void> _writes = Future.value();
   List<PdfOutlineNode> _outline = [];
@@ -74,23 +75,23 @@ class _BookReaderState extends State<BookReader> {
           _Paper.light;
     } else {
       _initialPage = _page = (progress['page'] as int?) ?? 1;
-      _restoring = false;
     }
   }
 
-  void _restoreScroll() {
-    _restoring = true;
+  void _restoreScroll({bool resuming = false}) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      if (_scroll.hasClients) {
+      if ((!resuming || _resuming) && _scroll.hasClients) {
+        _restoring = true;
         _scroll.jumpTo(_fraction * _scroll.position.maxScrollExtent);
+        _restoring = false;
       }
-      _restoring = false;
     });
   }
 
   void _scrolled() {
     if (_restoring || !_scroll.hasClients) return;
+    _resuming = false;
     final max = _scroll.position.maxScrollExtent;
     _fraction = max > 0 ? (_scroll.offset / max).clamp(0, 1) : 0;
     _queueSave();
@@ -126,6 +127,7 @@ class _BookReaderState extends State<BookReader> {
   }
 
   void _jump(int section, [String? anchor]) {
+    _resuming = false;
     setState(() {
       _section = section;
       _htmlKey = GlobalKey();
@@ -249,7 +251,6 @@ class _BookReaderState extends State<BookReader> {
       final ready =
           snapshot.connectionState == ConnectionState.done &&
           !snapshot.hasError;
-      if (ready && _isEpub && _restoring) _restoreScroll();
       return Scaffold(
         appBar: AppBar(
           title: Text(widget.book.title),
@@ -290,60 +291,69 @@ class _BookReaderState extends State<BookReader> {
       child: Column(
         children: [
           Expanded(
-            child: Scrollbar(
-              controller: _scroll,
-              child: SingleChildScrollView(
+            child: NotificationListener<ScrollMetricsNotification>(
+              onNotification: (notification) {
+                if (_resuming && notification.depth == 0) {
+                  _restoreScroll(resuming: true);
+                  WidgetsBinding.instance.ensureVisualUpdate();
+                }
+                return false;
+              },
+              child: Scrollbar(
                 controller: _scroll,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 26,
-                  vertical: 24,
-                ),
-                child: Center(
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 700),
-                    child: Html(
-                      key: ObjectKey(_htmlKey),
-                      anchorKey: _htmlKey,
-                      data: item.markup,
-                      style: {
-                        'body': Style(
-                          color: _paper.ink,
-                          fontSize: FontSize(_font),
-                          fontFamily: 'serif',
-                          lineHeight: const LineHeight(1.55),
-                        ),
-                        'a': Style(
-                          color: _paper.ink,
-                          textDecoration: TextDecoration.underline,
-                        ),
-                      },
-                      extensions: [
-                        TagExtension(
-                          tagsToExtend: const {'img'},
-                          builder: (context) {
-                            final bytes =
-                                _epub.images[_assetPath(
-                                  item.path,
-                                  context.attributes['src'],
-                                )];
-                            return bytes == null
-                                ? const SizedBox.shrink()
-                                : Image.memory(
-                                    bytes,
-                                    errorBuilder: (_, _, _) =>
-                                        const SizedBox.shrink(),
-                                  );
-                          },
-                        ),
-                      ],
-                      onLinkTap: (href, _, _) {
-                        final link = Uri.tryParse(href ?? '');
-                        final path = _assetPath(item.path, href);
-                        final index = _epub.sections.indexWhere(
-                          (section) => section.path == path,
-                        );
-                        if (index >= 0) _jump(index, link?.fragment);
-                      },
+                child: SingleChildScrollView(
+                  controller: _scroll,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 26,
+                    vertical: 24,
+                  ),
+                  child: Center(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 700),
+                      child: Html(
+                        key: ObjectKey(_htmlKey),
+                        anchorKey: _htmlKey,
+                        data: item.markup,
+                        style: {
+                          'body': Style(
+                            color: _paper.ink,
+                            fontSize: FontSize(_font),
+                            fontFamily: 'serif',
+                            lineHeight: const LineHeight(1.55),
+                          ),
+                          'a': Style(
+                            color: _paper.ink,
+                            textDecoration: TextDecoration.underline,
+                          ),
+                        },
+                        extensions: [
+                          TagExtension(
+                            tagsToExtend: const {'img'},
+                            builder: (context) {
+                              final bytes =
+                                  _epub.images[_assetPath(
+                                    item.path,
+                                    context.attributes['src'],
+                                  )];
+                              return bytes == null
+                                  ? const SizedBox.shrink()
+                                  : Image.memory(
+                                      bytes,
+                                      errorBuilder: (_, _, _) =>
+                                          const SizedBox.shrink(),
+                                    );
+                            },
+                          ),
+                        ],
+                        onLinkTap: (href, _, _) {
+                          final link = Uri.tryParse(href ?? '');
+                          final path = _assetPath(item.path, href);
+                          final index = _epub.sections.indexWhere(
+                            (section) => section.path == path,
+                          );
+                          if (index >= 0) _jump(index, link?.fragment);
+                        },
+                      ),
                     ),
                   ),
                 ),
