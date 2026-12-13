@@ -1320,6 +1320,7 @@ class _BookReaderState extends State<BookReader> {
     if (key == LogicalKeyboardKey.space && _hasFocusedControl(node)) {
       return KeyEventResult.ignored;
     }
+    if (_opening || _error != null) return KeyEventResult.ignored;
 
     if (!_isEpub) {
       if (key == LogicalKeyboardKey.arrowRight ||
