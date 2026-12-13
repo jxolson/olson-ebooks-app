@@ -1283,6 +1283,17 @@ class _BookReaderState extends State<BookReader> {
     _queueSave();
   }
 
+  bool _hasFocusedControl(FocusNode readerNode) {
+    final focus = FocusManager.instance.primaryFocus;
+    if (focus == null || focus == readerNode) return false;
+    final ctx = focus.context;
+    if (ctx == null) return false;
+    return ctx.findAncestorWidgetOfExactType<IconButton>() != null ||
+        ctx.findAncestorWidgetOfExactType<ButtonStyleButton>() != null ||
+        ctx.findAncestorWidgetOfExactType<PopupMenuButton<String>>() != null ||
+        ctx.findAncestorWidgetOfExactType<TextField>() != null;
+  }
+
   KeyEventResult _handleKey(FocusNode node, KeyEvent event) {
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
     final key = event.logicalKey;
@@ -1305,6 +1316,9 @@ class _BookReaderState extends State<BookReader> {
             key == LogicalKeyboardKey.bracketLeft)) {
       unawaited(Navigator.maybePop(context));
       return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.space && _hasFocusedControl(node)) {
+      return KeyEventResult.ignored;
     }
 
     if (!_isEpub) {
