@@ -365,20 +365,24 @@ class _HomeState extends State<_Home> {
 
   void _focusSearch() {
     if (_client == null) return;
-    if (_offlineTab) {
-      setState(() {
-        _offlineTab = false;
-        _selectedTab = true;
-      });
-    }
-    WidgetsBinding.instance.addPostFrameCallback((_) {
+    void selectField() {
       if (!mounted) return;
       _searchFocus.requestFocus();
       _search.selection = TextSelection(
         baseOffset: 0,
         extentOffset: _search.text.length,
       );
-    });
+    }
+
+    if (_offlineTab) {
+      setState(() {
+        _offlineTab = false;
+        _selectedTab = true;
+      });
+      WidgetsBinding.instance.addPostFrameCallback((_) => selectField());
+    } else {
+      selectField();
+    }
   }
 
   void _refreshCurrent() {
