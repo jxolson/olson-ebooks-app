@@ -1294,7 +1294,11 @@ class _BookReaderState extends State<BookReader> {
         ctx.findAncestorWidgetOfExactType<TextField>() != null;
   }
 
-  KeyEventResult _handleKey(FocusNode node, KeyEvent event) {
+  KeyEventResult _handleKey(
+    FocusNode node,
+    KeyEvent event, {
+    required bool ready,
+  }) {
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
     final key = event.logicalKey;
     final ctrlOrMeta =
@@ -1320,7 +1324,7 @@ class _BookReaderState extends State<BookReader> {
     if (key == LogicalKeyboardKey.space && _hasFocusedControl(node)) {
       return KeyEventResult.ignored;
     }
-    if (_opening || _error != null) return KeyEventResult.ignored;
+    if (!ready) return KeyEventResult.ignored;
 
     if (!_isEpub) {
       if (key == LogicalKeyboardKey.arrowRight ||
@@ -1471,7 +1475,7 @@ class _BookReaderState extends State<BookReader> {
           return Focus(
             focusNode: _focusNode,
             autofocus: true,
-            onKeyEvent: _handleKey,
+            onKeyEvent: (node, event) => _handleKey(node, event, ready: ready),
             child: Scaffold(
               backgroundColor: bg,
               appBar: (_distractionFree && themedChrome)
