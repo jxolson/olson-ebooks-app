@@ -47,7 +47,7 @@ void main() {
       await tester.pumpWidget(MaterialApp(home: BookReader(book: book)));
       final viewer = find.byType(PdfViewer);
       final next = find.byWidgetPredicate(
-        (widget) => widget is IconButton && widget.tooltip == 'Next section',
+        (widget) => widget is IconButton && widget.tooltip == 'Next page',
       );
       for (var i = 0; i < 100; i++) {
         await tester.runAsync(

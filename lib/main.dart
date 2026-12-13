@@ -3,8 +3,10 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:file_selector/file_selector.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show PlatformException;
+import 'package:flutter/services.dart'
+    show LogicalKeyboardKey, PlatformException;
 import 'package:path/path.dart' as paths;
 import 'package:share_plus/share_plus.dart';
 
@@ -22,6 +24,18 @@ const _paper = Color(0xfff7f6ef);
 const _shareLabel = 'Share / Apple Books…';
 const _exportLabel = 'Export copy…';
 
+class _AppScrollBehavior extends MaterialScrollBehavior {
+  const _AppScrollBehavior();
+
+  @override
+  Set<PointerDeviceKind> get dragDevices => const {
+    PointerDeviceKind.touch,
+    PointerDeviceKind.mouse,
+    PointerDeviceKind.stylus,
+    PointerDeviceKind.trackpad,
+  };
+}
+
 class OlsonApp extends StatelessWidget {
   const OlsonApp({super.key, this.createClient = CalibreClient.new});
 
@@ -31,6 +45,7 @@ class OlsonApp extends StatelessWidget {
   Widget build(BuildContext context) => MaterialApp(
     title: 'Olson EBooks',
     debugShowCheckedModeBanner: false,
+    scrollBehavior: const _AppScrollBehavior(),
     theme: ThemeData(
       colorScheme: ColorScheme.fromSeed(seedColor: _green, surface: _paper),
       scaffoldBackgroundColor: _paper,
@@ -68,6 +83,9 @@ class _Home extends StatefulWidget {
 
 class _HomeState extends State<_Home> {
   final _search = TextEditingController();
+  final _searchFocus = FocusNode();
+  final _catalogScroll = ScrollController();
+  final _downloadScroll = ScrollController();
   CalibreClient? _client;
   CatalogFeed? _root;
   CatalogFeed? _feed;
@@ -345,122 +363,208 @@ class _HomeState extends State<_Home> {
         : _covers.putIfAbsent(uri, () => _client!.cover(uri));
   }
 
+  void _focusSearch() {
+    if (_client == null) return;
+    if (_offlineTab) {
+      setState(() {
+        _offlineTab = false;
+        _selectedTab = true;
+      });
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _searchFocus.requestFocus();
+      _search.selection = TextSelection(
+        baseOffset: 0,
+        extentOffset: _search.text.length,
+      );
+    });
+  }
+
+  void _refreshCurrent() {
+    if (_offlineTab) {
+      _reloadDownloads();
+    } else if (_client != null) {
+      _root = null;
+      _open(_active);
+    }
+  }
+
   @override
   void dispose() {
     _search.dispose();
+    _searchFocus.dispose();
+    _catalogScroll.dispose();
+    _downloadScroll.dispose();
     _client?.close();
     super.dispose();
   }
 
   @override
-  Widget build(BuildContext context) => LayoutBuilder(
-    builder: (context, constraints) {
-      final wide = constraints.maxWidth >= 760;
-      return Scaffold(
-        appBar: AppBar(
-          title: const Text(
-            'Olson EBooks',
-            style: TextStyle(fontWeight: FontWeight.w800, letterSpacing: -0.6),
-          ),
-          actions: [
-            if (_client?.settings case final settings?)
-              PopupMenuButton<ServerRoute>(
-                tooltip: 'Switch connection',
-                enabled: !_switching,
-                onSelected: _switchRoute,
-                itemBuilder: (_) => [
-                  for (final route in ServerRoute.values)
-                    CheckedPopupMenuItem(
-                      value: route,
-                      checked: route == settings.route,
-                      enabled:
-                          route == ServerRoute.lan ||
-                          settings.tailscale != null,
-                      child: Text(
-                        route == ServerRoute.tailscale &&
-                                settings.tailscale == null
-                            ? 'Tailscale (not set up)'
-                            : route.label,
+  Widget build(BuildContext context) => CallbackShortcuts(
+    bindings: {
+      const SingleActivator(LogicalKeyboardKey.keyF, control: true):
+          _focusSearch,
+      const SingleActivator(LogicalKeyboardKey.keyF, meta: true): _focusSearch,
+      const SingleActivator(LogicalKeyboardKey.keyR, control: true):
+          _refreshCurrent,
+      const SingleActivator(LogicalKeyboardKey.keyR, meta: true):
+          _refreshCurrent,
+      const SingleActivator(LogicalKeyboardKey.f5): _refreshCurrent,
+      const SingleActivator(LogicalKeyboardKey.comma, control: true): () {
+        if (!_switching) _setup();
+      },
+      const SingleActivator(LogicalKeyboardKey.comma, meta: true): () {
+        if (!_switching) _setup();
+      },
+      const SingleActivator(LogicalKeyboardKey.digit1, control: true): () =>
+          _selectTab(0),
+      const SingleActivator(LogicalKeyboardKey.digit1, meta: true): () =>
+          _selectTab(0),
+      const SingleActivator(LogicalKeyboardKey.digit2, control: true): () =>
+          _selectTab(1),
+      const SingleActivator(LogicalKeyboardKey.digit2, meta: true): () =>
+          _selectTab(1),
+      const SingleActivator(LogicalKeyboardKey.arrowLeft, alt: true): () {
+        if (!_offlineTab && (_path.isNotEmpty || _query != null)) _back();
+      },
+      const SingleActivator(LogicalKeyboardKey.bracketLeft, meta: true): () {
+        if (!_offlineTab && (_path.isNotEmpty || _query != null)) _back();
+      },
+      const SingleActivator(LogicalKeyboardKey.escape): () {
+        if (_searchFocus.hasFocus) {
+          if (_search.text.isNotEmpty || _query != null) {
+            _clearSearch();
+          }
+          _searchFocus.unfocus();
+        } else if (!_offlineTab && (_path.isNotEmpty || _query != null)) {
+          _back();
+        }
+      },
+    },
+    child: Focus(
+      autofocus: true,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final wide = constraints.maxWidth >= 760;
+          final extended = constraints.maxWidth >= 1000;
+          return Scaffold(
+            appBar: AppBar(
+              title: const Text(
+                'Olson EBooks',
+                style: TextStyle(
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: -0.6,
+                ),
+              ),
+              actions: [
+                if (_client?.settings case final settings?)
+                  PopupMenuButton<ServerRoute>(
+                    tooltip: 'Switch connection',
+                    enabled: !_switching,
+                    onSelected: _switchRoute,
+                    itemBuilder: (_) => [
+                      for (final route in ServerRoute.values)
+                        CheckedPopupMenuItem(
+                          value: route,
+                          checked: route == settings.route,
+                          enabled:
+                              route == ServerRoute.lan ||
+                              settings.tailscale != null,
+                          child: Text(
+                            route == ServerRoute.tailscale &&
+                                    settings.tailscale == null
+                                ? 'Tailscale (not set up)'
+                                : route.label,
+                          ),
+                        ),
+                    ],
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      child: Row(
+                        children: [
+                          if (_switching)
+                            const SizedBox.square(
+                              dimension: 14,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          else
+                            const Icon(Icons.lan_outlined, size: 18),
+                          const SizedBox(width: 6),
+                          Text(settings.route.label),
+                          const Icon(Icons.arrow_drop_down),
+                        ],
                       ),
                     ),
-                ],
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
-                  child: Row(
-                    children: [
-                      if (_switching)
-                        const SizedBox.square(
-                          dimension: 14,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      else
-                        const Icon(Icons.lan_outlined, size: 18),
-                      const SizedBox(width: 6),
-                      Text(settings.route.label),
-                      const Icon(Icons.arrow_drop_down),
+                  ),
+                IconButton(
+                  onPressed: _switching ? null : _setup,
+                  tooltip: 'Server settings',
+                  icon: const Icon(Icons.settings_outlined),
+                ),
+                const SizedBox(width: 8),
+              ],
+            ),
+            bottomNavigationBar: wide
+                ? null
+                : NavigationBar(
+                    selectedIndex: _offlineTab ? 1 : 0,
+                    onDestinationSelected: _selectTab,
+                    destinations: const [
+                      NavigationDestination(
+                        icon: Icon(Icons.local_library_outlined),
+                        selectedIcon: Icon(Icons.local_library),
+                        label: 'Library',
+                      ),
+                      NavigationDestination(
+                        icon: Icon(Icons.download_for_offline_outlined),
+                        selectedIcon: Icon(Icons.download_for_offline),
+                        label: 'Downloads',
+                      ),
                     ],
                   ),
-                ),
-              ),
-            IconButton(
-              onPressed: _switching ? null : _setup,
-              tooltip: 'Server settings',
-              icon: const Icon(Icons.settings_outlined),
-            ),
-            const SizedBox(width: 8),
-          ],
-        ),
-        bottomNavigationBar: wide
-            ? null
-            : NavigationBar(
-                selectedIndex: _offlineTab ? 1 : 0,
-                onDestinationSelected: _selectTab,
-                destinations: const [
-                  NavigationDestination(
-                    icon: Icon(Icons.local_library_outlined),
-                    label: 'Library',
+            body: Row(
+              children: [
+                if (wide)
+                  NavigationRail(
+                    extended: extended,
+                    labelType: extended
+                        ? NavigationRailLabelType.none
+                        : NavigationRailLabelType.all,
+                    backgroundColor: _paper,
+                    selectedIndex: _offlineTab ? 1 : 0,
+                    onDestinationSelected: _selectTab,
+                    destinations: const [
+                      NavigationRailDestination(
+                        icon: Icon(Icons.local_library_outlined),
+                        selectedIcon: Icon(Icons.local_library),
+                        label: Text('Library'),
+                      ),
+                      NavigationRailDestination(
+                        icon: Icon(Icons.download_for_offline_outlined),
+                        selectedIcon: Icon(Icons.download_for_offline),
+                        label: Text('Downloads'),
+                      ),
+                    ],
                   ),
-                  NavigationDestination(
-                    icon: Icon(Icons.download_for_offline_outlined),
-                    label: 'Downloads',
-                  ),
-                ],
-              ),
-        body: Row(
-          children: [
-            if (wide)
-              NavigationRail(
-                extended: constraints.maxWidth >= 1000,
-                backgroundColor: _paper,
-                selectedIndex: _offlineTab ? 1 : 0,
-                onDestinationSelected: _selectTab,
-                destinations: const [
-                  NavigationRailDestination(
-                    icon: Icon(Icons.local_library_outlined),
-                    label: Text('Library'),
-                  ),
-                  NavigationRailDestination(
-                    icon: Icon(Icons.download_for_offline_outlined),
-                    label: Text('Downloads'),
-                  ),
-                ],
-              ),
-            if (wide) const VerticalDivider(width: 1),
-            Expanded(
-              child: SafeArea(
-                bottom: wide,
-                child: Center(
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 1280),
-                    child: _offlineTab ? _downloadView() : _catalogView(),
+                if (wide) const VerticalDivider(width: 1),
+                Expanded(
+                  child: SafeArea(
+                    bottom: wide,
+                    child: Center(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 1280),
+                        child: _offlineTab ? _downloadView() : _catalogView(),
+                      ),
+                    ),
                   ),
                 ),
-              ),
+              ],
             ),
-          ],
-        ),
-      );
-    },
+          );
+        },
+      ),
+    ),
   );
 
   Widget _catalogView() {
@@ -526,266 +630,342 @@ class _HomeState extends State<_Home> {
         _root = null;
         return _open(_active);
       },
-      child: CustomScrollView(
-        physics: const AlwaysScrollableScrollPhysics(),
-        slivers: [
-          SliverToBoxAdapter(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(22, 12, 22, 14),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  _Masthead(
-                    title: _root?.title.isNotEmpty == true
-                        ? _root!.title
-                        : 'Your reading room',
-                    subtitle: 'YOUR PERSONAL LIBRARY',
-                    icon: Icons.auto_stories_outlined,
-                  ),
-                  const SizedBox(height: 18),
-                  TextField(
-                    controller: _search,
-                    enabled: _client != null,
-                    textInputAction: TextInputAction.search,
-                    onChanged: (_) => setState(() {}),
-                    onSubmitted: _submit,
-                    decoration: InputDecoration(
-                      labelText: 'Search the library',
-                      hintText: 'Title, author, or keyword',
-                      prefixIcon: const Icon(Icons.search),
-                      suffixIcon: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          if (_search.text.isNotEmpty || _query != null)
+      child: Scrollbar(
+        controller: _catalogScroll,
+        child: CustomScrollView(
+          controller: _catalogScroll,
+          physics: const AlwaysScrollableScrollPhysics(),
+          slivers: [
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(22, 12, 22, 14),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    _Masthead(
+                      title: _root?.title.isNotEmpty == true
+                          ? _root!.title
+                          : 'Your reading room',
+                      subtitle: 'YOUR PERSONAL LIBRARY',
+                      icon: Icons.auto_stories_outlined,
+                    ),
+                    const SizedBox(height: 18),
+                    TextField(
+                      controller: _search,
+                      focusNode: _searchFocus,
+                      enabled: _client != null,
+                      textInputAction: TextInputAction.search,
+                      onChanged: (_) => setState(() {}),
+                      onSubmitted: _submit,
+                      decoration: InputDecoration(
+                        labelText: 'Search the library',
+                        hintText: 'Title, author, or keyword',
+                        prefixIcon: const Icon(Icons.search),
+                        suffixIcon: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (_search.text.isNotEmpty || _query != null)
+                              IconButton(
+                                tooltip: 'Clear search',
+                                onPressed: _clearSearch,
+                                icon: const Icon(Icons.close),
+                              ),
                             IconButton(
-                              tooltip: 'Clear search',
-                              onPressed: _clearSearch,
-                              icon: const Icon(Icons.close),
+                              tooltip: 'Search',
+                              onPressed: _client == null
+                                  ? null
+                                  : () => _submit(_search.text),
+                              icon: const Icon(Icons.arrow_forward),
                             ),
-                          IconButton(
-                            tooltip: 'Search',
-                            onPressed: _client == null
-                                ? null
-                                : () => _submit(_search.text),
-                            icon: const Icon(Icons.arrow_forward),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
                     ),
-                  ),
-                  if (sections.isNotEmpty) ...[
-                    const SizedBox(height: 14),
-                    SingleChildScrollView(
-                      scrollDirection: Axis.horizontal,
-                      child: Row(
+                    if (sections.isNotEmpty) ...[
+                      const SizedBox(height: 14),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
                         children: [
+                          if (sections.any((e) => _isRecent(e.subsection)))
+                            ChoiceChip(
+                              label: const Text('Recently added'),
+                              selected:
+                                  _query == null &&
+                                  _path.isEmpty &&
+                                  _showingRecent,
+                              onSelected: (_) {
+                                _search.clear();
+                                _query = null;
+                                _path.clear();
+                                _open(null);
+                              },
+                            ),
                           for (final entry in sections)
                             if (!_isRecent(entry.subsection))
-                              Padding(
-                                padding: const EdgeInsets.only(right: 8),
-                                child: ActionChip(
-                                  label: Text(entry.title),
-                                  onPressed: () => _browse(
-                                    entry.title,
-                                    entry.subsection!,
-                                    topLevel: true,
-                                  ),
+                              ChoiceChip(
+                                label: Text(entry.title),
+                                selected:
+                                    _query == null &&
+                                    _path.isNotEmpty &&
+                                    _path.first.$2 == entry.subsection,
+                                onSelected: (_) => _browse(
+                                  entry.title,
+                                  entry.subsection!,
+                                  topLevel: true,
                                 ),
                               ),
                         ],
                       ),
-                    ),
-                  ],
-                  const SizedBox(height: 16),
-                  Row(
-                    children: [
-                      if (_path.isNotEmpty || _query != null)
-                        IconButton(
-                          onPressed: _back,
-                          tooltip: 'Back to previous shelf',
-                          icon: const Icon(Icons.arrow_back),
-                        ),
-                      Expanded(
-                        child: Text(
-                          title,
-                          style: Theme.of(context).textTheme.headlineSmall
-                              ?.copyWith(fontWeight: FontWeight.w700),
-                        ),
-                      ),
-                      IconButton(
-                        onPressed: _client == null
-                            ? null
-                            : () {
-                                _root = null;
-                                _open(_active);
-                              },
-                        icon: const Icon(Icons.refresh),
-                        tooltip: 'Refresh library',
-                      ),
-                      IconButton(
-                        onPressed: () => setState(() => _grid = !_grid),
-                        tooltip: _grid ? 'List view' : 'Cover grid',
-                        icon: Icon(
-                          _grid
-                              ? Icons.view_list_outlined
-                              : Icons.grid_view_outlined,
-                        ),
-                      ),
                     ],
-                  ),
-                  if (books.isNotEmpty) ...[
-                    Wrap(
-                      spacing: 8,
+                    const SizedBox(height: 16),
+                    Row(
                       children: [
-                        PopupMenuButton<String>(
-                          tooltip: 'Sort books',
-                          onSelected: (value) => setState(() => _sort = value),
-                          itemBuilder: (_) => [
-                            for (final value in [
-                              'Server order',
-                              'Title',
-                              'Author',
-                              'Newest',
-                            ])
-                              PopupMenuItem(value: value, child: Text(value)),
-                          ],
-                          child: Chip(
-                            avatar: const Icon(Icons.sort, size: 16),
-                            label: Text(_sort),
+                        if (_path.isNotEmpty || _query != null)
+                          IconButton(
+                            onPressed: _back,
+                            tooltip: 'Back to previous shelf',
+                            icon: const Icon(Icons.arrow_back),
+                          ),
+                        Expanded(
+                          child: Semantics(
+                            header: true,
+                            child: Text(
+                              title,
+                              style: Theme.of(context).textTheme.headlineSmall
+                                  ?.copyWith(fontWeight: FontWeight.w700),
+                            ),
                           ),
                         ),
-                        PopupMenuButton<String>(
-                          tooltip: 'Filter by format',
-                          onSelected: (value) => setState(
-                            () => _format = value.isEmpty ? null : value,
-                          ),
-                          itemBuilder: (_) => [
-                            const PopupMenuItem(
-                              value: '',
-                              child: Text('All formats'),
-                            ),
-                            for (final format in formats)
-                              PopupMenuItem(value: format, child: Text(format)),
-                          ],
-                          child: Chip(
-                            avatar: const Icon(Icons.filter_list, size: 16),
-                            label: Text(_format ?? 'All formats'),
+                        IconButton(
+                          onPressed: _client == null
+                              ? null
+                              : () {
+                                  _root = null;
+                                  _open(_active);
+                                },
+                          icon: const Icon(Icons.refresh),
+                          tooltip: 'Refresh library',
+                        ),
+                        IconButton(
+                          onPressed: () => setState(() => _grid = !_grid),
+                          tooltip: _grid ? 'List view' : 'Cover grid',
+                          icon: Icon(
+                            _grid
+                                ? Icons.view_list_outlined
+                                : Icons.grid_view_outlined,
                           ),
                         ),
                       ],
                     ),
-                    Text(
-                      'Sort and format filter apply to loaded pages.',
-                      style: Theme.of(context).textTheme.bodySmall,
-                    ),
-                  ],
-                ],
-              ),
-            ),
-          ),
-          if (_loading)
-            const SliverToBoxAdapter(
-              child: Padding(
-                padding: EdgeInsets.all(32),
-                child: Center(child: CircularProgressIndicator()),
-              ),
-            )
-          else if (_error != null)
-            SliverToBoxAdapter(
-              child: _Empty(
-                icon: Icons.cloud_off_outlined,
-                title: 'Library unavailable',
-                subtitle: _error!,
-                action: Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  alignment: WrapAlignment.center,
-                  children: [
-                    OutlinedButton(
-                      onPressed: () => _open(_active),
-                      child: const Text('Try again'),
-                    ),
-                    TextButton(
-                      onPressed: _switching ? null : _setup,
-                      child: const Text('Server settings'),
-                    ),
+                    if (books.isNotEmpty) ...[
+                      const SizedBox(height: 10),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          PopupMenuButton<String>(
+                            tooltip: 'Sort books',
+                            onSelected: (value) =>
+                                setState(() => _sort = value),
+                            itemBuilder: (_) => [
+                              for (final value in [
+                                'Server order',
+                                'Title',
+                                'Author',
+                                'Newest',
+                              ])
+                                CheckedPopupMenuItem(
+                                  value: value,
+                                  checked: _sort == value,
+                                  child: Text(value),
+                                ),
+                            ],
+                            child: Chip(
+                              backgroundColor: _sort != 'Server order'
+                                  ? Theme.of(
+                                      context,
+                                    ).colorScheme.secondaryContainer
+                                  : null,
+                              avatar: const Icon(Icons.sort, size: 16),
+                              label: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Flexible(
+                                    child: Text(
+                                      _sort,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 2),
+                                  const Icon(Icons.arrow_drop_down, size: 18),
+                                ],
+                              ),
+                            ),
+                          ),
+                          PopupMenuButton<String>(
+                            tooltip: 'Filter by format',
+                            onSelected: (value) => setState(
+                              () => _format = value.isEmpty ? null : value,
+                            ),
+                            itemBuilder: (_) => [
+                              CheckedPopupMenuItem(
+                                value: '',
+                                checked: _format == null,
+                                child: const Text('All formats'),
+                              ),
+                              for (final format in formats)
+                                CheckedPopupMenuItem(
+                                  value: format,
+                                  checked: _format == format,
+                                  child: Text(format),
+                                ),
+                            ],
+                            child: Chip(
+                              backgroundColor: _format != null
+                                  ? Theme.of(
+                                      context,
+                                    ).colorScheme.secondaryContainer
+                                  : null,
+                              avatar: const Icon(Icons.filter_list, size: 16),
+                              label: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Flexible(
+                                    child: Text(
+                                      _format ?? 'All formats',
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 2),
+                                  const Icon(Icons.arrow_drop_down, size: 18),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        'Sort and format filter apply to loaded pages.',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ],
                   ],
                 ),
               ),
-            )
-          else ...[
-            SliverList.list(
-              children: [
-                for (final entry in navigation)
-                  ListTile(
-                    contentPadding: const EdgeInsets.symmetric(horizontal: 24),
-                    leading: const Icon(Icons.folder_outlined),
-                    title: Text(entry.title),
-                    subtitle: entry.description.isEmpty
-                        ? null
-                        : Text(entry.description),
-                    trailing: const Icon(Icons.chevron_right),
-                    onTap: () => _browse(entry.title, entry.subsection!),
-                  ),
-              ],
             ),
-            if (_grid)
-              SliverPadding(
-                padding: const EdgeInsets.symmetric(horizontal: 22),
-                sliver: SliverGrid.builder(
-                  gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-                    maxCrossAxisExtent: 190,
-                    mainAxisSpacing: 18,
-                    crossAxisSpacing: 14,
-                    childAspectRatio: 0.68,
-                  ),
-                  itemCount: visible.length,
-                  itemBuilder: (_, index) => _BookTile(
-                    book: visible[index],
-                    cover: _coverFor(visible[index]),
-                    onTap: () => _showBook(visible[index]),
+            if (_loading)
+              const SliverToBoxAdapter(
+                child: Padding(
+                  padding: EdgeInsets.all(32),
+                  child: Center(child: CircularProgressIndicator()),
+                ),
+              )
+            else if (_error != null)
+              SliverToBoxAdapter(
+                child: _Empty(
+                  icon: Icons.cloud_off_outlined,
+                  title: 'Library unavailable',
+                  subtitle: _error!,
+                  action: Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    alignment: WrapAlignment.center,
+                    children: [
+                      OutlinedButton(
+                        onPressed: () => _open(_active),
+                        child: const Text('Try again'),
+                      ),
+                      TextButton(
+                        onPressed: _switching ? null : _setup,
+                        child: const Text('Server settings'),
+                      ),
+                    ],
                   ),
                 ),
               )
-            else
-              SliverList.builder(
-                itemCount: visible.length,
-                itemBuilder: (_, index) {
-                  final book = visible[index];
-                  return ListTile(
-                    contentPadding: const EdgeInsets.symmetric(
-                      horizontal: 24,
-                      vertical: 4,
+            else ...[
+              SliverList.list(
+                children: [
+                  for (final entry in navigation)
+                    ListTile(
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 24,
+                      ),
+                      leading: const Icon(Icons.folder_outlined),
+                      title: Text(entry.title),
+                      subtitle: entry.description.isEmpty
+                          ? null
+                          : Text(entry.description),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: () => _browse(entry.title, entry.subsection!),
                     ),
-                    leading: SizedBox(
-                      width: 38,
-                      height: 54,
-                      child: _Cover(book: book, data: _coverFor(book)),
-                    ),
-                    title: Text(book.title),
-                    subtitle: Text(book.authors.join(', ')),
-                    trailing: const Icon(Icons.chevron_right),
-                    onTap: () => _showBook(book),
-                  );
-                },
+                ],
               ),
-            if (visible.isEmpty && (navigation.isEmpty || books.isNotEmpty))
-              SliverToBoxAdapter(child: _emptyCatalog(books.isNotEmpty)),
-            if (_feed?.next != null)
-              SliverToBoxAdapter(
-                child: Center(
-                  child: Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: OutlinedButton(
-                      onPressed: _more ? null : _next,
-                      child: Text(_more ? 'Loading…' : 'Load more'),
+              if (_grid)
+                SliverPadding(
+                  padding: const EdgeInsets.symmetric(horizontal: 22),
+                  sliver: SliverGrid.builder(
+                    gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
+                      maxCrossAxisExtent: 190,
+                      mainAxisSpacing: 18,
+                      crossAxisSpacing: 14,
+                      mainAxisExtent:
+                          258.0 +
+                          (MediaQuery.textScalerOf(context).scale(14) / 14 -
+                                      1.0)
+                                  .clamp(0.0, 2.0) *
+                              52.0,
+                    ),
+                    itemCount: visible.length,
+                    itemBuilder: (_, index) => _BookTile(
+                      book: visible[index],
+                      cover: _coverFor(visible[index]),
+                      onTap: () => _showBook(visible[index]),
+                    ),
+                  ),
+                )
+              else
+                SliverList.builder(
+                  itemCount: visible.length,
+                  itemBuilder: (_, index) {
+                    final book = visible[index];
+                    return ListTile(
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 24,
+                        vertical: 4,
+                      ),
+                      leading: SizedBox(
+                        width: 38,
+                        height: 54,
+                        child: _Cover(book: book, data: _coverFor(book)),
+                      ),
+                      title: Text(book.title),
+                      subtitle: Text(book.authors.join(', ')),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: () => _showBook(book),
+                    );
+                  },
+                ),
+              if (visible.isEmpty && (navigation.isEmpty || books.isNotEmpty))
+                SliverToBoxAdapter(child: _emptyCatalog(books.isNotEmpty)),
+              if (_feed?.next != null)
+                SliverToBoxAdapter(
+                  child: Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: OutlinedButton(
+                        onPressed: _more ? null : _next,
+                        child: Text(_more ? 'Loading…' : 'Load more'),
+                      ),
                     ),
                   ),
                 ),
-              ),
+            ],
+            const SliverToBoxAdapter(child: SizedBox(height: 24)),
           ],
-          const SliverToBoxAdapter(child: SizedBox(height: 24)),
-        ],
+        ),
       ),
     );
   }
@@ -832,107 +1012,114 @@ class _HomeState extends State<_Home> {
 
   Widget _downloadView() => FutureBuilder<List<LocalBook>>(
     future: _downloads,
-    builder: (context, snapshot) => ListView(
-      padding: const EdgeInsets.all(22),
-      children: [
-        const _Masthead(
-          title: 'Available offline',
-          subtitle: 'YOUR DOWNLOADS',
-          icon: Icons.download_done,
-        ),
-        const SizedBox(height: 18),
-        if (snapshot.connectionState != ConnectionState.done)
-          const Center(child: CircularProgressIndicator())
-        else if (snapshot.hasError)
-          _Empty(
-            icon: Icons.cloud_off_outlined,
-            title: 'Downloads unavailable',
-            subtitle: 'Local storage could not be read.',
-            action: OutlinedButton(
-              onPressed: _reloadDownloads,
-              child: const Text('Retry'),
-            ),
-          )
-        else if (snapshot.data!.isEmpty)
-          const _Empty(
-            icon: Icons.download_for_offline_outlined,
-            title: 'Nothing downloaded yet',
-            subtitle:
-                'Download a format from any book to keep it here, even when you’re offline.',
-          )
-        else
-          for (final book in snapshot.data!)
-            ListTile(
-              leading: const Icon(Icons.book_outlined),
-              title: Text(book.title),
-              subtitle: Text(
-                [
-                  book.authors,
-                  book.format,
-                ].where((value) => value.isNotEmpty).join(' · '),
+    builder: (context, snapshot) => Scrollbar(
+      controller: _downloadScroll,
+      child: ListView(
+        controller: _downloadScroll,
+        padding: const EdgeInsets.all(22),
+        children: [
+          const _Masthead(
+            title: 'Available offline',
+            subtitle: 'YOUR DOWNLOADS',
+            icon: Icons.download_done,
+          ),
+          const SizedBox(height: 18),
+          if (snapshot.connectionState != ConnectionState.done)
+            const Center(child: CircularProgressIndicator())
+          else if (snapshot.hasError)
+            _Empty(
+              icon: Icons.cloud_off_outlined,
+              title: 'Downloads unavailable',
+              subtitle: 'Local storage could not be read.',
+              action: OutlinedButton(
+                onPressed: _reloadDownloads,
+                child: const Text('Retry'),
               ),
-              onTap: ['EPUB', 'PDF'].contains(book.format)
-                  ? () => _read(context, book)
-                  : () => _fileAction(context, book, share: !Platform.isLinux),
-              trailing: Builder(
-                builder: (buttonContext) => PopupMenuButton<String>(
-                  tooltip: 'Download actions',
-                  onSelected: (action) async {
-                    if (action == 'Remove') {
-                      final remove = await showDialog<bool>(
-                        context: context,
-                        builder: (context) => AlertDialog(
-                          title: const Text('Remove download?'),
-                          content: const Text(
-                            'This removes the local copy and its reading progress, not the book on your server.',
+            )
+          else if (snapshot.data!.isEmpty)
+            const _Empty(
+              icon: Icons.download_for_offline_outlined,
+              title: 'Nothing downloaded yet',
+              subtitle:
+                  'Download a format from any book to keep it here, even when you’re offline.',
+            )
+          else
+            for (final book in snapshot.data!)
+              ListTile(
+                leading: const Icon(Icons.book_outlined),
+                title: Text(book.title),
+                subtitle: Text(
+                  [
+                    book.authors,
+                    book.format,
+                  ].where((value) => value.isNotEmpty).join(' · '),
+                ),
+                onTap: ['EPUB', 'PDF'].contains(book.format)
+                    ? () => _read(context, book)
+                    : () =>
+                          _fileAction(context, book, share: !Platform.isLinux),
+                trailing: Builder(
+                  builder: (buttonContext) => PopupMenuButton<String>(
+                    tooltip: 'Download actions',
+                    onSelected: (action) async {
+                      if (action == 'Remove') {
+                        final remove = await showDialog<bool>(
+                          context: context,
+                          builder: (context) => AlertDialog(
+                            title: const Text('Remove download?'),
+                            content: const Text(
+                              'This removes the local copy and its reading progress, not the book on your server.',
+                            ),
+                            actions: [
+                              TextButton(
+                                onPressed: () => Navigator.pop(context, false),
+                                child: const Text('Cancel'),
+                              ),
+                              FilledButton(
+                                onPressed: () => Navigator.pop(context, true),
+                                child: const Text('Remove'),
+                              ),
+                            ],
                           ),
-                          actions: [
-                            TextButton(
-                              onPressed: () => Navigator.pop(context, false),
-                              child: const Text('Cancel'),
-                            ),
-                            FilledButton(
-                              onPressed: () => Navigator.pop(context, true),
-                              child: const Text('Remove'),
-                            ),
-                          ],
-                        ),
-                      );
-                      if (remove != true || !mounted) return;
-                      try {
-                        await _offline.remove(book);
-                        if (mounted) _reloadDownloads();
-                      } catch (error) {
-                        if (context.mounted) _notice(context, _problem(error));
+                        );
+                        if (remove != true || !mounted) return;
+                        try {
+                          await _offline.remove(book);
+                          if (mounted) _reloadDownloads();
+                        } catch (error) {
+                          if (context.mounted) {
+                            _notice(context, _problem(error));
+                          }
+                        }
+                      } else if (buttonContext.mounted) {
+                        await _fileAction(
+                          buttonContext,
+                          book,
+                          share: action == _shareLabel,
+                        );
                       }
-                    } else if (buttonContext.mounted) {
-                      await _fileAction(
-                        buttonContext,
-                        book,
-                        share: action == _shareLabel,
-                      );
-                    }
-                  },
-                  itemBuilder: (_) => [
-                    if (!Platform.isLinux)
+                    },
+                    itemBuilder: (_) => [
+                      if (!Platform.isLinux)
+                        const PopupMenuItem(
+                          value: _shareLabel,
+                          child: Text(_shareLabel),
+                        ),
+                      if (!Platform.isIOS)
+                        const PopupMenuItem(
+                          value: _exportLabel,
+                          child: Text(_exportLabel),
+                        ),
                       const PopupMenuItem(
-                        value: _shareLabel,
-                        child: Text(_shareLabel),
+                        value: 'Remove',
+                        child: Text('Remove download'),
                       ),
-                    if (!Platform.isIOS)
-                      const PopupMenuItem(
-                        value: _exportLabel,
-                        child: Text(_exportLabel),
-                      ),
-                    const PopupMenuItem(
-                      value: 'Remove',
-                      child: Text('Remove download'),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
-            ),
-      ],
+        ],
+      ),
     ),
   );
 }
@@ -1019,112 +1206,144 @@ class _SetupState extends State<_Setup> {
   }
 
   @override
-  Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: const Text('Server settings')),
-    body: SafeArea(
-      child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 550),
-          child: ListView(
-            padding: const EdgeInsets.all(22),
-            children: [
-              const _Masthead(
-                title: 'Connect your library',
-                subtitle: 'CALIBRE-WEB',
-                icon: Icons.link,
-              ),
-              const SizedBox(height: 20),
-              const Text(
-                'Save the home network address and, optionally, a Tailscale address for the same Calibre-Web library. Both use the same login; leave it blank if the server allows anonymous access.',
-              ),
-              const SizedBox(height: 20),
-              TextField(
-                controller: _lan,
-                enabled: !_busy,
-                keyboardType: TextInputType.url,
-                decoration: const InputDecoration(labelText: 'LAN server URL'),
-              ),
-              const SizedBox(height: 14),
-              TextField(
-                controller: _tailscale,
-                enabled: !_busy,
-                keyboardType: TextInputType.url,
-                decoration: const InputDecoration(
-                  labelText: 'Tailscale server URL (optional)',
-                  hintText: 'http://your-server.tailnet.ts.net:8083',
-                ),
-              ),
-              const SizedBox(height: 14),
-              Text(
-                'Connect using',
-                style: Theme.of(context).textTheme.labelLarge,
-              ),
-              const SizedBox(height: 6),
-              Align(
-                alignment: Alignment.centerLeft,
-                child: SegmentedButton<ServerRoute>(
-                  segments: [
-                    for (final route in ServerRoute.values)
-                      ButtonSegment(value: route, label: Text(route.label)),
-                  ],
-                  selected: {_route},
-                  onSelectionChanged: _busy
-                      ? null
-                      : (routes) => setState(() => _route = routes.single),
-                ),
-              ),
-              const SizedBox(height: 14),
-              TextField(
-                controller: _user,
-                enabled: !_busy,
-                autocorrect: false,
-                decoration: const InputDecoration(labelText: 'Username'),
-              ),
-              const SizedBox(height: 14),
-              TextField(
-                controller: _password,
-                enabled: !_busy,
-                obscureText: _hide,
-                onSubmitted: (_) => _save(),
-                decoration: InputDecoration(
-                  labelText: 'Password',
-                  suffixIcon: IconButton(
-                    tooltip: _hide ? 'Show password' : 'Hide password',
-                    onPressed: () => setState(() => _hide = !_hide),
-                    icon: Icon(
-                      _hide
-                          ? Icons.visibility_outlined
-                          : Icons.visibility_off_outlined,
-                    ),
+  Widget build(BuildContext context) => CallbackShortcuts(
+    bindings: {
+      const SingleActivator(LogicalKeyboardKey.escape): () {
+        if (!_busy) Navigator.maybePop(context);
+      },
+    },
+    child: Focus(
+      autofocus: true,
+      child: Scaffold(
+        appBar: AppBar(title: const Text('Server settings')),
+        body: SafeArea(
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 550),
+              child: Scrollbar(
+                child: AutofillGroup(
+                  child: ListView(
+                    padding: const EdgeInsets.all(22),
+                    children: [
+                      const _Masthead(
+                        title: 'Connect your library',
+                        subtitle: 'CALIBRE-WEB',
+                        icon: Icons.link,
+                      ),
+                      const SizedBox(height: 20),
+                      const Text(
+                        'Save the home network address and, optionally, a Tailscale address for the same Calibre-Web library. Both use the same login; leave it blank if the server allows anonymous access.',
+                      ),
+                      const SizedBox(height: 20),
+                      TextField(
+                        controller: _lan,
+                        enabled: !_busy,
+                        keyboardType: TextInputType.url,
+                        textInputAction: TextInputAction.next,
+                        autofillHints: const [AutofillHints.url],
+                        decoration: const InputDecoration(
+                          labelText: 'LAN server URL',
+                        ),
+                      ),
+                      const SizedBox(height: 14),
+                      TextField(
+                        controller: _tailscale,
+                        enabled: !_busy,
+                        keyboardType: TextInputType.url,
+                        textInputAction: TextInputAction.next,
+                        autofillHints: const [AutofillHints.url],
+                        decoration: const InputDecoration(
+                          labelText: 'Tailscale server URL (optional)',
+                          hintText: 'http://your-server.tailnet.ts.net:8083',
+                        ),
+                      ),
+                      const SizedBox(height: 14),
+                      Text(
+                        'Connect using',
+                        style: Theme.of(context).textTheme.labelLarge,
+                      ),
+                      const SizedBox(height: 6),
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: SegmentedButton<ServerRoute>(
+                          segments: [
+                            for (final route in ServerRoute.values)
+                              ButtonSegment(
+                                value: route,
+                                label: Text(route.label),
+                              ),
+                          ],
+                          selected: {_route},
+                          onSelectionChanged: _busy
+                              ? null
+                              : (routes) =>
+                                    setState(() => _route = routes.single),
+                        ),
+                      ),
+                      const SizedBox(height: 14),
+                      TextField(
+                        controller: _user,
+                        enabled: !_busy,
+                        autocorrect: false,
+                        textInputAction: TextInputAction.next,
+                        autofillHints: const [AutofillHints.username],
+                        decoration: const InputDecoration(
+                          labelText: 'Username',
+                        ),
+                      ),
+                      const SizedBox(height: 14),
+                      TextField(
+                        controller: _password,
+                        enabled: !_busy,
+                        obscureText: _hide,
+                        textInputAction: TextInputAction.done,
+                        autofillHints: const [AutofillHints.password],
+                        onSubmitted: (_) => _save(),
+                        decoration: InputDecoration(
+                          labelText: 'Password',
+                          suffixIcon: IconButton(
+                            tooltip: _hide ? 'Show password' : 'Hide password',
+                            onPressed: () => setState(() => _hide = !_hide),
+                            icon: Icon(
+                              _hide
+                                  ? Icons.visibility_outlined
+                                  : Icons.visibility_off_outlined,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 14),
+                      const Text(
+                        'Use HTTP only on a trusted network. When available, prefer HTTPS. Credentials are saved in your system’s secure storage.',
+                      ),
+                      if (_error != null)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 14),
+                          child: Text(
+                            _error!,
+                            style: TextStyle(
+                              color: Theme.of(context).colorScheme.error,
+                            ),
+                          ),
+                        ),
+                      const SizedBox(height: 20),
+                      FilledButton.icon(
+                        onPressed: _busy ? null : _save,
+                        icon: _busy
+                            ? const SizedBox.square(
+                                dimension: 16,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              )
+                            : const Icon(Icons.check),
+                        label: Text(_busy ? 'Connecting…' : 'Connect and save'),
+                      ),
+                    ],
                   ),
                 ),
               ),
-              const SizedBox(height: 14),
-              const Text(
-                'Use HTTP only on a trusted network. When available, prefer HTTPS. Credentials are saved in your system’s secure storage.',
-              ),
-              if (_error != null)
-                Padding(
-                  padding: const EdgeInsets.only(top: 14),
-                  child: Text(
-                    _error!,
-                    style: TextStyle(
-                      color: Theme.of(context).colorScheme.error,
-                    ),
-                  ),
-                ),
-              const SizedBox(height: 20),
-              FilledButton.icon(
-                onPressed: _busy ? null : _save,
-                icon: _busy
-                    ? const SizedBox.square(
-                        dimension: 16,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Icon(Icons.check),
-                label: Text(_busy ? 'Connecting…' : 'Connect and save'),
-              ),
-            ],
+            ),
           ),
         ),
       ),
@@ -1244,96 +1463,144 @@ class _DetailState extends State<BookDetail> {
   }
 
   @override
-  Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: const Text('Book details')),
-    body: SafeArea(
-      child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 850),
-          child: ListView(
-            padding: const EdgeInsets.all(22),
-            children: [
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  SizedBox(
-                    width: 104,
-                    height: 150,
-                    child: _Cover(book: widget.book, data: widget.cover),
-                  ),
-                  const SizedBox(width: 18),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
+  Widget build(BuildContext context) => CallbackShortcuts(
+    bindings: {
+      const SingleActivator(LogicalKeyboardKey.escape): () =>
+          Navigator.maybePop(context),
+      const SingleActivator(LogicalKeyboardKey.arrowLeft, alt: true): () =>
+          Navigator.maybePop(context),
+      const SingleActivator(LogicalKeyboardKey.bracketLeft, meta: true): () =>
+          Navigator.maybePop(context),
+    },
+    child: Focus(
+      autofocus: true,
+      child: Scaffold(
+        appBar: AppBar(title: const Text('Book details')),
+        body: SafeArea(
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final wide = constraints.maxWidth >= 600;
+              final coverWidth = wide ? 136.0 : 96.0;
+              final coverHeight = wide ? 196.0 : 138.0;
+              return Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 850),
+                  child: Scrollbar(
+                    child: ListView(
+                      padding: const EdgeInsets.all(22),
                       children: [
-                        Text(
-                          widget.book.title,
-                          style: Theme.of(context).textTheme.headlineMedium
-                              ?.copyWith(fontWeight: FontWeight.w800),
-                        ),
-                        if (widget.book.authors.isNotEmpty)
-                          Text(
-                            widget.book.authors.join(', '),
-                            style: Theme.of(context).textTheme.titleMedium,
-                          ),
-                        const SizedBox(height: 8),
-                        Wrap(
-                          spacing: 6,
-                          runSpacing: 2,
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            for (final tag in widget.book.tags)
-                              Chip(label: Text(tag)),
+                            SizedBox(
+                              width: coverWidth,
+                              height: coverHeight,
+                              child: _Cover(
+                                book: widget.book,
+                                data: widget.cover,
+                              ),
+                            ),
+                            const SizedBox(width: 18),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Semantics(
+                                    header: true,
+                                    child: Text(
+                                      widget.book.title,
+                                      style:
+                                          (wide
+                                                  ? Theme.of(
+                                                      context,
+                                                    ).textTheme.headlineMedium
+                                                  : Theme.of(
+                                                      context,
+                                                    ).textTheme.headlineSmall)
+                                              ?.copyWith(
+                                                fontWeight: FontWeight.w800,
+                                              ),
+                                    ),
+                                  ),
+                                  if (widget.book.authors.isNotEmpty)
+                                    Text(
+                                      widget.book.authors.join(', '),
+                                      style: Theme.of(
+                                        context,
+                                      ).textTheme.titleMedium,
+                                    ),
+                                  const SizedBox(height: 8),
+                                  Wrap(
+                                    spacing: 6,
+                                    runSpacing: 4,
+                                    children: [
+                                      for (final tag in widget.book.tags)
+                                        Chip(label: Text(tag)),
+                                    ],
+                                  ),
+                                ],
+                              ),
+                            ),
                           ],
                         ),
+                        if (widget.book.description.isNotEmpty) ...[
+                          const SizedBox(height: 20),
+                          Semantics(
+                            header: true,
+                            child: Text(
+                              'About this book',
+                              style: Theme.of(context).textTheme.titleLarge,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          SelectionArea(
+                            child: Text(
+                              widget.book.description,
+                              style: const TextStyle(height: 1.45),
+                            ),
+                          ),
+                        ],
+                        const SizedBox(height: 22),
+                        Semantics(
+                          header: true,
+                          child: Text(
+                            'Formats & devices',
+                            style: Theme.of(context).textTheme.titleLarge,
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                        if (_selected case final format?) ...[
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            children: [
+                              for (final choice in widget.book.formats)
+                                ChoiceChip(
+                                  label: Text(choice.name),
+                                  selected: choice == format,
+                                  avatar: _saved.containsKey(choice.name)
+                                      ? const Icon(
+                                          Icons.download_done,
+                                          semanticLabel: 'Saved offline',
+                                        )
+                                      : null,
+                                  onSelected: _busy
+                                      ? null
+                                      : (_) =>
+                                            setState(() => _selected = choice),
+                                ),
+                            ],
+                          ),
+                          const SizedBox(height: 10),
+                          _formatCard(format),
+                        ] else
+                          const Text('No ebook formats are available.'),
                       ],
                     ),
                   ),
-                ],
-              ),
-              if (widget.book.description.isNotEmpty) ...[
-                const SizedBox(height: 20),
-                Text(
-                  'About this book',
-                  style: Theme.of(context).textTheme.titleLarge,
                 ),
-                const SizedBox(height: 8),
-                Text(
-                  widget.book.description,
-                  style: const TextStyle(height: 1.45),
-                ),
-              ],
-              const SizedBox(height: 22),
-              Text(
-                'Formats & devices',
-                style: Theme.of(context).textTheme.titleLarge,
-              ),
-              const SizedBox(height: 10),
-              if (_selected case final format?) ...[
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 4,
-                  children: [
-                    for (final choice in widget.book.formats)
-                      ChoiceChip(
-                        label: Text(choice.name),
-                        selected: choice == format,
-                        avatar: _saved.containsKey(choice.name)
-                            ? const Icon(
-                                Icons.download_done,
-                                semanticLabel: 'Saved offline',
-                              )
-                            : null,
-                        onSelected: _busy
-                            ? null
-                            : (_) => setState(() => _selected = choice),
-                      ),
-                  ],
-                ),
-                const SizedBox(height: 8),
-                _formatCard(format),
-              ] else
-                const Text('No ebook formats are available.'),
-            ],
+              );
+            },
           ),
         ),
       ),
@@ -1342,7 +1609,7 @@ class _DetailState extends State<BookDetail> {
 
   Widget _formatCard(BookFormat format) => Card(
     child: Padding(
-      padding: const EdgeInsets.all(14),
+      padding: const EdgeInsets.all(16),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -1356,10 +1623,12 @@ class _DetailState extends State<BookDetail> {
             const Padding(
               padding: EdgeInsets.symmetric(vertical: 10),
               child: LinearProgressIndicator(),
-            ),
+            )
+          else
+            const SizedBox(height: 10),
           Wrap(
-            spacing: 7,
-            runSpacing: 4,
+            spacing: 8,
+            runSpacing: 8,
             children: [
               if (format.readable)
                 FilledButton.icon(
@@ -1502,47 +1771,61 @@ class _Masthead extends StatelessWidget {
   final IconData icon;
 
   @override
-  Widget build(BuildContext context) => DecoratedBox(
-    decoration: BoxDecoration(
-      borderRadius: BorderRadius.circular(20),
-      gradient: const LinearGradient(colors: [_green, Color(0xff143931)]),
-    ),
-    child: Padding(
-      padding: const EdgeInsets.all(24),
-      child: Row(
-        children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  subtitle,
-                  style: const TextStyle(
-                    color: Color(0xffc4ddd0),
-                    letterSpacing: 2,
-                    fontSize: 11,
-                    fontWeight: FontWeight.w700,
-                  ),
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, constraints) {
+      final compact = constraints.maxWidth < 460;
+      return DecoratedBox(
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(compact ? 16 : 20),
+          gradient: const LinearGradient(colors: [_green, Color(0xff143931)]),
+        ),
+        child: Padding(
+          padding: EdgeInsets.all(compact ? 16 : 24),
+          child: Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      subtitle,
+                      style: const TextStyle(
+                        color: Color(0xffc4ddd0),
+                        letterSpacing: 2,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    SizedBox(height: compact ? 4 : 8),
+                    Semantics(
+                      header: true,
+                      child: Text(
+                        title,
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: compact ? 22 : 30,
+                          height: 1.15,
+                          fontWeight: FontWeight.w700,
+                          fontFamily: 'serif',
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
-                const SizedBox(height: 8),
-                Text(
-                  title,
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 30,
-                    height: 1.12,
-                    fontWeight: FontWeight.w700,
-                    fontFamily: 'serif',
-                  ),
+              ),
+              const SizedBox(width: 14),
+              ExcludeSemantics(
+                child: Icon(
+                  icon,
+                  size: compact ? 34 : 44,
+                  color: const Color(0xffdece99),
                 ),
-              ],
-            ),
+              ),
+            ],
           ),
-          const SizedBox(width: 14),
-          Icon(icon, size: 44, color: const Color(0xffdece99)),
-        ],
-      ),
-    ),
+        ),
+      );
+    },
   );
 }
 
@@ -1591,31 +1874,48 @@ class _BookTile extends StatelessWidget {
   final VoidCallback onTap;
 
   @override
-  Widget build(BuildContext context) => InkWell(
-    borderRadius: BorderRadius.circular(10),
-    onTap: onTap,
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Expanded(
-          child: _Cover(book: book, data: cover),
+  Widget build(BuildContext context) {
+    final authors = book.authors.join(', ');
+    final label = authors.isEmpty ? book.title : '${book.title} by $authors';
+    return Semantics(
+      button: true,
+      label: label,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(10),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.all(4),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: ExcludeSemantics(
+                  child: _Cover(book: book, data: cover),
+                ),
+              ),
+              const SizedBox(height: 7),
+              ExcludeSemantics(
+                child: Text(
+                  book.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontWeight: FontWeight.w700),
+                ),
+              ),
+              ExcludeSemantics(
+                child: Text(
+                  authors,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ),
+            ],
+          ),
         ),
-        const SizedBox(height: 7),
-        Text(
-          book.title,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: const TextStyle(fontWeight: FontWeight.w700),
-        ),
-        Text(
-          book.authors.join(', '),
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: Theme.of(context).textTheme.bodySmall,
-        ),
-      ],
-    ),
-  );
+      ),
+    );
+  }
 }
 
 class _Cover extends StatelessWidget {
@@ -1639,18 +1939,25 @@ class _Cover extends StatelessWidget {
       alignment: Alignment.center,
       child: const Icon(Icons.menu_book_rounded, color: Color(0xfff4e0b3)),
     );
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(8),
-      child: SizedBox.expand(
-        child: FutureBuilder<Uint8List>(
-          future: data,
-          builder: (context, snapshot) => snapshot.hasData
-              ? Image.memory(
-                  snapshot.data!,
-                  fit: BoxFit.cover,
-                  errorBuilder: (_, _, _) => placeholder(),
-                )
-              : placeholder(),
+    return DecoratedBox(
+      position: DecorationPosition.foreground,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: Colors.black.withValues(alpha: 0.08)),
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(8),
+        child: SizedBox.expand(
+          child: FutureBuilder<Uint8List>(
+            future: data,
+            builder: (context, snapshot) => snapshot.hasData
+                ? Image.memory(
+                    snapshot.data!,
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, _, _) => placeholder(),
+                  )
+                : placeholder(),
+          ),
         ),
       ),
     );
