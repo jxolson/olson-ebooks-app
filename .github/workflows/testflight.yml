@@ -143,10 +143,24 @@ jobs:
           ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
           PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
         run: |
+          export_dir="$RUNNER_TEMP/export"
+          shopt -s nullglob
+          ipa_files=()
+          for ipa in "$export_dir"/*.ipa; do
+            if [[ -f "$ipa" ]]; then
+              ipa_files+=("$ipa")
+            fi
+          done
+          if (( ${#ipa_files[@]} != 1 )); then
+            echo "::error::Expected exactly one exported .ipa in $export_dir; found ${#ipa_files[@]}"
+            ls -la "$export_dir" || true
+            exit 1
+          fi
+
           umask 077
           export API_PRIVATE_KEYS_DIR="$RUNNER_TEMP/app-store-keys"
           mkdir -p "$API_PRIVATE_KEYS_DIR"
           trap 'rm -f "$API_PRIVATE_KEYS_DIR/AuthKey_$KEY_ID.p8"' EXIT
           printf '%s\n' "$PRIVATE_KEY" > "$API_PRIVATE_KEYS_DIR/AuthKey_$KEY_ID.p8"
-          xcrun altool --upload-app -f "$RUNNER_TEMP/export/Runner.ipa" -t ios \
+          xcrun altool --upload-app -f "${ipa_files[0]}" -t ios \
             --api-key "$KEY_ID" --api-issuer "$ISSUER_ID"
