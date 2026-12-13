@@ -6,7 +6,7 @@ import 'package:file_selector/file_selector.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart'
-    show LogicalKeyboardKey, PlatformException;
+    show LogicalKeyboardKey, PlatformException, TextInput;
 import 'package:path/path.dart' as paths;
 import 'package:share_plus/share_plus.dart';
 
