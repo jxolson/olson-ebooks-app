@@ -701,6 +701,7 @@ class _HomeState extends State<_Home> {
                               onSelected: (_) {
                                 _search.clear();
                                 _query = null;
+                                _format = null;
                                 _path.clear();
                                 _open(null);
                               },
