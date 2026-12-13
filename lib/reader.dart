@@ -2084,6 +2084,13 @@ class _BookReaderState extends State<BookReader> {
           params: PdfViewerParams(
             pageAnchor: PdfPageAnchor.topCenter,
             pageAnchorEnd: PdfPageAnchor.topCenter,
+            onKey: (params, key, isRealKeyPress) {
+              if (HardwareKeyboard.instance.isAltPressed &&
+                  key == LogicalKeyboardKey.arrowLeft) {
+                return false;
+              }
+              return null;
+            },
             onViewSizeChanged: (size, previous, controller) {
               if (previous == null || !controller.isReady) return;
               final width = controller.layout.documentSize.width;
