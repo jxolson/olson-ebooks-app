@@ -7,7 +7,7 @@
 3. Create or reuse an [Apple Distribution certificate](https://developer.apple.com/account/resources/certificates/list) whose private key you have. Export the certificate **with its private key** from Keychain Access as a password-protected `.p12`. In [Profiles](https://developer.apple.com/account/resources/profiles/list), create a **Distribution → App Store Connect** profile for `org.olsonbooks.olsonEbooks` using that certificate and download the `.mobileprovision` file.
 4. In [App Store Connect → Users and Access → Integrations → App Store Connect API](https://appstoreconnect.apple.com/access/integrations/api), create or reuse a team API key that can upload builds (for example, **App Manager**). Copy its Key ID and Issuer ID and download the `AuthKey_….p8` file. New private keys can only be downloaded once.
 5. In [GitHub → Settings → Environments](https://github.com/jxolson/olson-ebooks-app/settings/environments), create the `testflight` environment. Under **Deployment branches and tags**, select **Selected branches and tags**, then add a **Branch** rule for `main` and a separate **Tag** rule for `v*`. Enable **Required reviewers** if you want an approval before upload and your plan supports it.
-6. Under **Environment variables**, set `APPLE_TEAM_ID` to the Apple Developer Team ID (not the Issuer ID) and `IOS_BUNDLE_ID` to `org.olsonbooks.olsonEbooks`. Add the following under **Environment secrets**:
+6. Add the following six **Environment secrets**:
 
    | Environment secret | Value |
    | --- | --- |
@@ -19,6 +19,8 @@
    | `APP_STORE_CONNECT_PRIVATE_KEY` | Full `.p8` text, including the BEGIN/END lines |
 
    To copy a file as Base64 on macOS, run `base64 -i '/path/to/file' | tr -d '\n' | pbcopy`. Scope the secrets to `testflight`; don't commit the signing files or paste them into issues or chat.
+
+   No **Environment variables** are required. The workflow defaults to `APPLE_TEAM_ID=G8CZ26555B` and `IOS_BUNDLE_ID=org.olsonbooks.olsonEbooks`. You can override either default in the `testflight` environment. `APPLE_TEAM_ID` must be the Developer Team ID, not the Issuer ID, and `IOS_BUNDLE_ID` must match the Runner bundle ID and provisioning profile.
 
 ## Upload a build
 
