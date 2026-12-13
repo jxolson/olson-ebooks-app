@@ -1185,6 +1185,7 @@ class _SetupState extends State<_Setup> {
       final root = await client.feed(client.catalog);
       if (!mounted) return;
       await _saveSettings(settings);
+      TextInput.finishAutofillContext(shouldSave: true);
       if (!mounted) return;
       Navigator.pop(context, (client, root));
       client = null;
@@ -1226,6 +1227,7 @@ class _SetupState extends State<_Setup> {
               constraints: const BoxConstraints(maxWidth: 550),
               child: Scrollbar(
                 child: AutofillGroup(
+                  onDisposeAction: AutofillContextAction.cancel,
                   child: ListView(
                     padding: const EdgeInsets.all(22),
                     children: [
