@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:archive/archive.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_html/flutter_html.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:olson_ebooks/reader.dart';
@@ -202,6 +203,72 @@ void main() {
     expect(find.text('Prologue'), findsOneWidget);
     expect(find.text('Epilogue'), findsOneWidget);
   });
+
+  testWidgets(
+    'collapses secondary reader actions into overflow menu on narrow split-view widths',
+    (tester) async {
+      await openBook(tester);
+      await tester.binding.setSurfaceSize(const Size(375, 812));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpAndSettle();
+
+      expect(find.byTooltip('Table of contents'), findsOneWidget);
+      expect(find.byTooltip('Reading appearance'), findsOneWidget);
+      expect(find.byTooltip('Search in book'), findsNothing);
+      expect(find.byTooltip('More reader actions'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('More reader actions'));
+      await tester.pumpAndSettle();
+      expect(find.text('Search in book'), findsOneWidget);
+      expect(find.text('Add bookmark'), findsOneWidget);
+      expect(find.text('Distraction-free mode'), findsOneWidget);
+      await tester.tap(find.text('Search in book'));
+      await tester.pumpAndSettle();
+      expect(find.byType(TextField), findsOneWidget);
+      Navigator.of(tester.element(find.byType(TextField))).pop();
+      await tester.pumpAndSettle();
+
+      await tester.binding.setSurfaceSize(const Size(820, 1020));
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('Search in book'), findsOneWidget);
+      expect(find.byTooltip('More reader actions'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'supports keyboard shortcuts for font size, TOC, and appearance',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(900, 700));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await openBook(tester);
+
+      double bodyFontSize() =>
+          tester.widget<Html>(find.byType(Html)).style['body']!.fontSize!.value;
+
+      final initial = bodyFontSize();
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.equal);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pumpAndSettle();
+      expect(bodyFontSize(), initial + 2);
+
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.minus);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pumpAndSettle();
+      expect(bodyFontSize(), initial);
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyT);
+      await tester.pumpAndSettle();
+      expect(find.text('Named heading'), findsOneWidget);
+      Navigator.of(tester.element(find.text('Named heading'))).pop();
+      await tester.pumpAndSettle();
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+      await tester.pumpAndSettle();
+      expect(find.text('Black'), findsOneWidget);
+    },
+  );
 }
 
 final imagePng = base64Decode(

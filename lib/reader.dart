@@ -1264,13 +1264,96 @@ class _BookReaderState extends State<BookReader> {
     );
   }
 
-  KeyEventResult _handleKey(FocusNode node, KeyEvent event) {
-    if (event is! KeyDownEvent || !_isEpub) return KeyEventResult.ignored;
+  void _adjustFont(double delta) {
+    final next = (_font + delta).clamp(14.0, 34.0);
+    if (next == _font) return;
+    setState(() {
+      _font = next;
+      _refreshHtml();
+    });
+    _queueSave();
+  }
+
+  void _resetFont() {
+    if (_font == 20.0) return;
+    setState(() {
+      _font = 20.0;
+      _refreshHtml();
+    });
+    _queueSave();
+  }
+
+  bool _hasFocusedControl(FocusNode readerNode) {
+    final focus = FocusManager.instance.primaryFocus;
+    if (focus == null || focus == readerNode) return false;
+    final ctx = focus.context;
+    if (ctx == null) return false;
+    return ctx.findAncestorWidgetOfExactType<IconButton>() != null ||
+        ctx.findAncestorWidgetOfExactType<ButtonStyleButton>() != null ||
+        ctx.findAncestorWidgetOfExactType<PopupMenuButton<String>>() != null ||
+        ctx.findAncestorWidgetOfExactType<TextField>() != null;
+  }
+
+  KeyEventResult _handleKey(
+    FocusNode node,
+    KeyEvent event, {
+    required bool ready,
+  }) {
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
     final key = event.logicalKey;
     final ctrlOrMeta =
         HardwareKeyboard.instance.isControlPressed ||
         HardwareKeyboard.instance.isMetaPressed;
+    final alt = HardwareKeyboard.instance.isAltPressed;
     final shift = HardwareKeyboard.instance.isShiftPressed;
+
+    if (key == LogicalKeyboardKey.escape) {
+      if (_distractionFree) {
+        setState(() => _distractionFree = false);
+      } else {
+        unawaited(Navigator.maybePop(context));
+      }
+      return KeyEventResult.handled;
+    }
+    if ((alt && key == LogicalKeyboardKey.arrowLeft) ||
+        (HardwareKeyboard.instance.isMetaPressed &&
+            key == LogicalKeyboardKey.bracketLeft)) {
+      unawaited(Navigator.maybePop(context));
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.space && _hasFocusedControl(node)) {
+      return KeyEventResult.ignored;
+    }
+    if (!ready) return KeyEventResult.ignored;
+
+    if (!_isEpub) {
+      if (key == LogicalKeyboardKey.arrowRight ||
+          key == LogicalKeyboardKey.pageDown ||
+          (key == LogicalKeyboardKey.space && !shift)) {
+        if (_page < _totalPages) {
+          _goToPdfPage(_page + 1);
+          return KeyEventResult.handled;
+        }
+        return KeyEventResult.ignored;
+      }
+      if (key == LogicalKeyboardKey.arrowLeft ||
+          key == LogicalKeyboardKey.pageUp ||
+          (key == LogicalKeyboardKey.space && shift)) {
+        if (_totalPages > 0 && _page > 1) {
+          _goToPdfPage(_page - 1);
+          return KeyEventResult.handled;
+        }
+        return KeyEventResult.ignored;
+      }
+      if (!ctrlOrMeta &&
+          !alt &&
+          key == LogicalKeyboardKey.keyT &&
+          _outline.isNotEmpty) {
+        _pdfContents();
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
 
     if (ctrlOrMeta && key == LogicalKeyboardKey.keyF) {
       unawaited(_openSearch());
@@ -1280,8 +1363,31 @@ class _BookReaderState extends State<BookReader> {
       _toggleBookmark();
       return KeyEventResult.handled;
     }
-    if (key == LogicalKeyboardKey.escape && _distractionFree) {
-      setState(() => _distractionFree = false);
+    if (ctrlOrMeta &&
+        (key == LogicalKeyboardKey.equal ||
+            key == LogicalKeyboardKey.add ||
+            key == LogicalKeyboardKey.numpadAdd)) {
+      _adjustFont(2);
+      return KeyEventResult.handled;
+    }
+    if (ctrlOrMeta &&
+        (key == LogicalKeyboardKey.minus ||
+            key == LogicalKeyboardKey.numpadSubtract)) {
+      _adjustFont(-2);
+      return KeyEventResult.handled;
+    }
+    if (ctrlOrMeta &&
+        (key == LogicalKeyboardKey.digit0 ||
+            key == LogicalKeyboardKey.numpad0)) {
+      _resetFont();
+      return KeyEventResult.handled;
+    }
+    if (!ctrlOrMeta && !alt && key == LogicalKeyboardKey.keyT) {
+      unawaited(_openReaderPanel(initialTab: 0));
+      return KeyEventResult.handled;
+    }
+    if (!ctrlOrMeta && !alt && key == LogicalKeyboardKey.keyA) {
+      _readerOptions();
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.pageDown ||
@@ -1292,6 +1398,14 @@ class _BookReaderState extends State<BookReader> {
     if (key == LogicalKeyboardKey.pageUp ||
         (key == LogicalKeyboardKey.space && shift)) {
       _scrollByViewport(-0.85);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowDown) {
+      _scrollByViewport(0.2);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowUp) {
+      _scrollByViewport(-0.2);
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.arrowRight &&
@@ -1354,92 +1468,154 @@ class _BookReaderState extends State<BookReader> {
       final barFg = themedChrome ? _paper.ink : null;
       final bookmarked = themedChrome && _currentBookmark != null;
 
-      return Focus(
-        focusNode: _focusNode,
-        autofocus: true,
-        onKeyEvent: _handleKey,
-        child: Scaffold(
-          backgroundColor: bg,
-          appBar: (_distractionFree && themedChrome)
-              ? null
-              : AppBar(
-                  backgroundColor: barBg,
-                  foregroundColor: barFg,
-                  iconTheme: barFg != null ? IconThemeData(color: barFg) : null,
-                  title: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        widget.book.title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      if (themedChrome)
-                        Text(
-                          '${_chapterTitleFor(_section)} · ${(_overallProgress * 100).round().clamp(0, 100)}%',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: _paper.muted,
-                            fontWeight: FontWeight.w400,
+      return LayoutBuilder(
+        builder: (context, constraints) {
+          final compactAppBar = constraints.maxWidth < 520;
+
+          return Focus(
+            focusNode: _focusNode,
+            autofocus: true,
+            onKeyEvent: (node, event) => _handleKey(node, event, ready: ready),
+            child: Scaffold(
+              backgroundColor: bg,
+              appBar: (_distractionFree && themedChrome)
+                  ? null
+                  : AppBar(
+                      backgroundColor: barBg,
+                      foregroundColor: barFg,
+                      iconTheme: barFg != null
+                          ? IconThemeData(color: barFg)
+                          : null,
+                      title: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            widget.book.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
                           ),
-                        ),
-                    ],
-                  ),
-                  actions: [
-                    if (ready && _isEpub)
-                      IconButton(
-                        tooltip: 'Search in book',
-                        icon: const Icon(Icons.search),
-                        onPressed: _openSearch,
+                          if (themedChrome)
+                            Text(
+                              '${_chapterTitleFor(_section)} · ${(_overallProgress * 100).round().clamp(0, 100)}%',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: _paper.muted,
+                                fontWeight: FontWeight.w400,
+                              ),
+                            ),
+                        ],
                       ),
-                    if (ready && _isEpub)
-                      IconButton(
-                        tooltip: bookmarked
-                            ? 'Remove bookmark'
-                            : 'Add bookmark',
-                        icon: Icon(
-                          bookmarked ? Icons.bookmark : Icons.bookmark_border,
-                          color: bookmarked ? _paper.accent : barFg,
-                        ),
-                        onPressed: _toggleBookmark,
+                      actions: [
+                        if (ready && _isEpub && !compactAppBar)
+                          IconButton(
+                            tooltip: 'Search in book',
+                            icon: const Icon(Icons.search),
+                            onPressed: _openSearch,
+                          ),
+                        if (ready && _isEpub && !compactAppBar)
+                          IconButton(
+                            tooltip: bookmarked
+                                ? 'Remove bookmark'
+                                : 'Add bookmark',
+                            icon: Icon(
+                              bookmarked
+                                  ? Icons.bookmark
+                                  : Icons.bookmark_border,
+                              color: bookmarked ? _paper.accent : barFg,
+                            ),
+                            onPressed: _toggleBookmark,
+                          ),
+                        if (ready && (_isEpub || _outline.isNotEmpty))
+                          IconButton(
+                            tooltip: 'Table of contents',
+                            icon: const Icon(Icons.toc),
+                            onPressed: _isEpub
+                                ? () => _openReaderPanel(initialTab: 0)
+                                : _pdfContents,
+                          ),
+                        if (ready && _isEpub)
+                          IconButton(
+                            tooltip: 'Reading appearance',
+                            icon: const Icon(Icons.text_fields),
+                            onPressed: _readerOptions,
+                          ),
+                        if (ready && _isEpub && !compactAppBar)
+                          IconButton(
+                            tooltip: 'Distraction-free mode',
+                            icon: const Icon(Icons.fullscreen),
+                            onPressed: () =>
+                                setState(() => _distractionFree = true),
+                          ),
+                        if (ready && _isEpub && compactAppBar)
+                          PopupMenuButton<String>(
+                            tooltip: 'More reader actions',
+                            icon: const Icon(Icons.more_vert),
+                            onSelected: (action) {
+                              switch (action) {
+                                case 'search':
+                                  unawaited(_openSearch());
+                                case 'bookmark':
+                                  _toggleBookmark();
+                                case 'fullscreen':
+                                  setState(() => _distractionFree = true);
+                              }
+                            },
+                            itemBuilder: (_) => [
+                              const PopupMenuItem(
+                                value: 'search',
+                                child: ListTile(
+                                  dense: true,
+                                  contentPadding: EdgeInsets.zero,
+                                  leading: Icon(Icons.search),
+                                  title: Text('Search in book'),
+                                ),
+                              ),
+                              PopupMenuItem(
+                                value: 'bookmark',
+                                child: ListTile(
+                                  dense: true,
+                                  contentPadding: EdgeInsets.zero,
+                                  leading: Icon(
+                                    bookmarked
+                                        ? Icons.bookmark
+                                        : Icons.bookmark_border,
+                                  ),
+                                  title: Text(
+                                    bookmarked
+                                        ? 'Remove bookmark'
+                                        : 'Add bookmark',
+                                  ),
+                                ),
+                              ),
+                              const PopupMenuItem(
+                                value: 'fullscreen',
+                                child: ListTile(
+                                  dense: true,
+                                  contentPadding: EdgeInsets.zero,
+                                  leading: Icon(Icons.fullscreen),
+                                  title: Text('Distraction-free mode'),
+                                ),
+                              ),
+                            ],
+                          ),
+                      ],
+                    ),
+              body: snapshot.hasError
+                  ? const Center(
+                      child: Text(
+                        'This book could not be opened. It may be damaged or protected by DRM.',
                       ),
-                    if (ready && (_isEpub || _outline.isNotEmpty))
-                      IconButton(
-                        tooltip: 'Table of contents',
-                        icon: const Icon(Icons.toc),
-                        onPressed: _isEpub
-                            ? () => _openReaderPanel(initialTab: 0)
-                            : _pdfContents,
-                      ),
-                    if (ready && _isEpub)
-                      IconButton(
-                        tooltip: 'Reading appearance',
-                        icon: const Icon(Icons.text_fields),
-                        onPressed: _readerOptions,
-                      ),
-                    if (ready && _isEpub)
-                      IconButton(
-                        tooltip: 'Distraction-free mode',
-                        icon: const Icon(Icons.fullscreen),
-                        onPressed: () =>
-                            setState(() => _distractionFree = true),
-                      ),
-                  ],
-                ),
-          body: snapshot.hasError
-              ? const Center(
-                  child: Text(
-                    'This book could not be opened. It may be damaged or protected by DRM.',
-                  ),
-                )
-              : !ready
-              ? const Center(child: CircularProgressIndicator())
-              : _isEpub
-              ? _epubView()
-              : _pdfView(),
-        ),
+                    )
+                  : !ready
+                  ? const Center(child: CircularProgressIndicator())
+                  : _isEpub
+                  ? _epubView()
+                  : _pdfView(),
+            ),
+          );
+        },
       );
     },
   );
@@ -1876,12 +2052,15 @@ class _BookReaderState extends State<BookReader> {
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Text(
-                        '$pct% · ${_section + 1} / ${_epub.sections.length}',
-                        style: TextStyle(
-                          color: _paper.ink,
-                          fontSize: 13,
-                          fontWeight: FontWeight.w600,
+                      Semantics(
+                        liveRegion: true,
+                        child: Text(
+                          '$pct% · ${_section + 1} / ${_epub.sections.length}',
+                          style: TextStyle(
+                            color: _paper.ink,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                          ),
                         ),
                       ),
                       if (_bookmarks.isNotEmpty || _highlights.isNotEmpty)
@@ -1924,6 +2103,13 @@ class _BookReaderState extends State<BookReader> {
           params: PdfViewerParams(
             pageAnchor: PdfPageAnchor.topCenter,
             pageAnchorEnd: PdfPageAnchor.topCenter,
+            onKey: (params, key, isRealKeyPress) {
+              if (HardwareKeyboard.instance.isAltPressed &&
+                  key == LogicalKeyboardKey.arrowLeft) {
+                return false;
+              }
+              return null;
+            },
             onViewSizeChanged: (size, previous, controller) {
               if (previous == null || !controller.isReady) return;
               final width = controller.layout.documentSize.width;
@@ -1983,17 +2169,20 @@ class _BookReaderState extends State<BookReader> {
         mainAxisSize: MainAxisSize.min,
         children: [
           IconButton(
-            tooltip: 'Previous section',
+            tooltip: 'Previous page',
             color: ink,
             onPressed: previous,
             icon: const Icon(Icons.chevron_left),
           ),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 24),
-            child: Text(label, style: TextStyle(color: ink)),
+            child: Semantics(
+              liveRegion: true,
+              child: Text(label, style: TextStyle(color: ink)),
+            ),
           ),
           IconButton(
-            tooltip: 'Next section',
+            tooltip: 'Next page',
             color: ink,
             onPressed: next,
             icon: const Icon(Icons.chevron_right),

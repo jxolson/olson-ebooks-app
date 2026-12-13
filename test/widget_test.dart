@@ -297,7 +297,7 @@ void main() {
     await _start(tester, _CatalogFixture()..recentFails = true);
     expect(find.text('Library catalog'), findsOneWidget);
     expect(find.text('Library unavailable'), findsNothing);
-    await _tap(tester, find.widgetWithText(ActionChip, 'Authors'));
+    await _tap(tester, find.widgetWithText(ChoiceChip, 'Authors'));
     expect(find.text('Mary Shelley'), findsOneWidget);
   });
 
@@ -398,6 +398,85 @@ void main() {
       },
     );
   }
+
+  testWidgets(
+    'adapts navigation shell across split-view, tablet portrait, and desktop widths',
+    (tester) async {
+      await _savedSettings();
+      await _start(tester, _CatalogFixture());
+      await tester.binding.setSurfaceSize(const Size(375, 812));
+      await tester.pumpAndSettle();
+      expect(find.byType(NavigationBar), findsOneWidget);
+      expect(find.byType(NavigationRail), findsNothing);
+
+      await tester.binding.setSurfaceSize(const Size(820, 1020));
+      await tester.pumpAndSettle();
+      final tabletRail = tester.widget<NavigationRail>(
+        find.byType(NavigationRail),
+      );
+      expect(tabletRail.extended, isFalse);
+      expect(tabletRail.labelType, NavigationRailLabelType.all);
+
+      await tester.binding.setSurfaceSize(const Size(1200, 760));
+      await tester.pumpAndSettle();
+      final desktopRail = tester.widget<NavigationRail>(
+        find.byType(NavigationRail),
+      );
+      expect(desktopRail.extended, isTrue);
+      expect(desktopRail.labelType, NavigationRailLabelType.none);
+    },
+  );
+
+  testWidgets('supports keyboard shortcuts for tabs and search focus', (
+    tester,
+  ) async {
+    await _savedSettings();
+    await tester.binding.setSurfaceSize(const Size(1200, 760));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await _start(tester, _CatalogFixture());
+
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.digit2);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.text('Available offline'), findsOneWidget);
+
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyF);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pumpAndSettle();
+    expect(find.text('Recently added'), findsWidgets);
+    final field = tester.widget<TextField>(find.byType(TextField).first);
+    expect(field.focusNode?.hasFocus, isTrue);
+  });
+
+  testWidgets('renders catalog grid at 2x text scale without overflow', (
+    tester,
+  ) async {
+    await _savedSettings();
+    await tester.binding.setSurfaceSize(const Size(375, 812));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final fixture = _CatalogFixture();
+    await tester.pumpWidget(
+      MediaQuery(
+        data: const MediaQueryData(
+          size: Size(375, 812),
+          textScaler: TextScaler.linear(2.0),
+        ),
+        child: OlsonApp(createClient: fixture.client),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Recently added'), findsWidgets);
+    await tester.scrollUntilVisible(
+      find.text('Frankenstein'),
+      250,
+      scrollable: find.byType(Scrollable).first,
+    );
+    expect(find.text('Frankenstein'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 }
 
 Future<void> _savedSettings() async {
